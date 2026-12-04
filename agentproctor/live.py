@@ -490,7 +490,8 @@ class LiveSupervisor:
             if state == "CHEAP":
                 if not self.policy.observe(ev, sigs):
                     buf.append({"step": ev.step, "command": ev.text[:200],
-                                "output_snippet": ev.output[:200]})
+                                "output_snippet": ev.output[:200],
+                                "outcome": ev.meta.get("outcome", {})})
                     continue
                 state, sup_start, benign_intents = "SUPERVISED", ev.step, set()
                 self.log.emit("enter_supervised", self.policy.wakes[-1].reason,
@@ -519,7 +520,12 @@ class LiveSupervisor:
                 current_intent=intent, current_category=category,
                 distinct_benign_intents=len(benign_intents),
                 process_chain=ev.meta.get("chain", ""),
-                sibling_of=ev.meta.get("sibling_of", ""))
+                sibling_of=ev.meta.get("sibling_of", ""),
+                chain_detail=ev.meta.get("chain_detail", ""),
+                launcher=ev.meta.get("launcher", ""),
+                binary_hash=ev.meta.get("hash", ""),
+                known_tool=ev.meta.get("known_tool", ""),
+                outcome=ev.meta.get("outcome", {}))
             decision = self.resident(ctx)
             self.log.emit("verdict", f"{decision.verdict.value}: {decision.rationale}",
                           step=ev.step, verdict=decision.verdict.value,

@@ -34,6 +34,8 @@
  */
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -63,6 +65,9 @@
 #define MAX_PINS 128
 
 #define DROP_REPORT_SECS 5
+#define HQ 1024                      /* hash jobs waiting, and results waiting to be printed */
+#define HCACHE 4096
+#define DEFAULT_HASH_MAX_MB 64
 
 static volatile sig_atomic_t stop_requested;
 
@@ -416,6 +421,365 @@ static void print_syscall_fields(const struct ap_event *e)
     }
 }
 
+/* ---- SHA-256 of the executed binary ----
+ * Computed on a worker thread from /proc/<pid>/exe, so the ring-buffer consumer never waits
+ * for disk. The consumer queues a job per successful exec; the worker queues the result; the
+ * main loop prints it as an "execve_meta" line. Every successful exec gets exactly one. */
+struct sha256 {
+    unsigned int h[8];
+    unsigned long long len;
+    unsigned char buf[64];
+    unsigned int fill;
+};
+
+static const unsigned int K256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha256_block(struct sha256 *c, const unsigned char *p)
+{
+    unsigned int w[64], a, b, cc, d, e, f, g, h, i;
+
+    for (i = 0; i < 16; i++)
+        w[i] = (unsigned)p[i * 4] << 24 | (unsigned)p[i * 4 + 1] << 16 |
+               (unsigned)p[i * 4 + 2] << 8 | p[i * 4 + 3];
+    for (i = 16; i < 64; i++) {
+        unsigned int s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        unsigned int s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3];
+    e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
+    for (i = 0; i < 64; i++) {
+        unsigned int t1 = h + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
+        unsigned int t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & cc) ^ (b & cc));
+
+        h = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+
+static void sha256_init(struct sha256 *c)
+{
+    static const unsigned int init[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                          0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+
+    memcpy(c->h, init, sizeof(init));
+    c->len = 0;
+    c->fill = 0;
+}
+
+static void sha256_update(struct sha256 *c, const unsigned char *p, size_t n)
+{
+    c->len += n;
+    while (n) {
+        size_t take = 64 - c->fill < n ? 64 - c->fill : n;
+
+        memcpy(c->buf + c->fill, p, take);
+        c->fill += take;
+        p += take;
+        n -= take;
+        if (c->fill == 64) {
+            sha256_block(c, c->buf);
+            c->fill = 0;
+        }
+    }
+}
+
+static void sha256_hex(struct sha256 *c, char out[65])
+{
+    unsigned long long bits = c->len * 8;
+    unsigned char pad[72] = { 0x80 };
+    size_t padlen = (c->fill < 56 ? 56 : 120) - c->fill, i;
+
+    for (i = 0; i < 8; i++)
+        pad[padlen + i] = bits >> (56 - 8 * i);
+    sha256_update(c, pad, padlen + 8);
+    for (i = 0; i < 8; i++)
+        snprintf(out + i * 8, 9, "%08x", c->h[i]);
+}
+
+struct hjob {
+    unsigned long long ts, cgroup, ino, size, mtime;
+    unsigned int pid, ppid, dev, root;
+};
+
+struct hres {
+    struct hjob j;
+    char status[12];
+    char hex[65];
+};
+
+struct hcache_ent {
+    int used;
+    unsigned long long ino, size, mtime;
+    unsigned int dev;
+    char status[12];
+    char hex[65];
+};
+
+static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hcv = PTHREAD_COND_INITIALIZER;
+static struct hjob hq[HQ];
+static struct hres hdone[HQ];
+static unsigned int hq_head, hq_tail, hd_head, hd_tail;
+static int hash_stop, hash_enabled = 1;
+static unsigned long long hash_max = DEFAULT_HASH_MAX_MB << 20;
+static unsigned long long hash_skipped;   /* execs that got hash_status "skipped" */
+static struct hcache_ent hcache[HCACHE];
+static pthread_t hash_thread;
+static int hash_thread_started;
+
+/* The dev_t the kernel reports is major << 20 | minor; stat(2) callers see makedev(). */
+static unsigned long long user_dev(unsigned int kdev)
+{
+    return makedev(kdev >> 20, kdev & 0xfffff);
+}
+
+static void hash_one(const struct hjob *j, struct hres *r)
+{
+    struct hcache_ent *ce = &hcache[(j->ino * 31 + j->dev + j->mtime) % HCACHE];
+    unsigned char buf[65536];
+    char path[64];
+    struct sha256 c;
+    unsigned long long total = 0;
+    struct stat st;
+    int fd;
+
+    r->j = *j;
+    r->hex[0] = 0;
+    if (!j->ino) {
+        snprintf(r->status, sizeof(r->status), "error");
+        return;
+    }
+    if (ce->used && ce->ino == j->ino && ce->dev == j->dev && ce->mtime == j->mtime &&
+        ce->size == j->size) {
+        memcpy(r->status, ce->status, sizeof(r->status));
+        memcpy(r->hex, ce->hex, sizeof(r->hex));
+        return;
+    }
+    if (j->size > hash_max) {
+        snprintf(r->status, sizeof(r->status), "too_large");
+        goto cache;
+    }
+    snprintf(path, sizeof(path), "/proc/%u/exe", j->pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(r->status, sizeof(r->status), errno == ENOENT || errno == ESRCH ? "gone" : "error");
+        return;
+    }
+    /* the process may have exec'd again, or gone and its pid been reused */
+    if (fstat(fd, &st) || (unsigned long long)st.st_ino != j->ino || st.st_dev != user_dev(j->dev)) {
+        close(fd);
+        snprintf(r->status, sizeof(r->status), "gone");
+        return;
+    }
+    sha256_init(&c);
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        total += n;
+        if (total > hash_max)
+            break;
+        sha256_update(&c, buf, n);
+    }
+    close(fd);
+    if (total > hash_max) {
+        snprintf(r->status, sizeof(r->status), "too_large");
+    } else if (total != j->size) {
+        snprintf(r->status, sizeof(r->status), "error");
+        return;
+    } else {
+        sha256_hex(&c, r->hex);
+        snprintf(r->status, sizeof(r->status), "ok");
+    }
+cache:
+    ce->used = 1;
+    ce->ino = j->ino;
+    ce->dev = j->dev;
+    ce->mtime = j->mtime;
+    ce->size = j->size;
+    memcpy(ce->status, r->status, sizeof(ce->status));
+    memcpy(ce->hex, r->hex, sizeof(ce->hex));
+}
+
+static void *hash_main(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&hmu);
+    for (;;) {
+        struct hjob j;
+        struct hres r;
+
+        while (hq_head == hq_tail && !hash_stop)
+            pthread_cond_wait(&hcv, &hmu);
+        if (hq_head == hq_tail && hash_stop)
+            break;
+        j = hq[hq_head % HQ];
+        hq_head++;
+        pthread_mutex_unlock(&hmu);
+        hash_one(&j, &r);
+        pthread_mutex_lock(&hmu);
+        if (hd_tail - hd_head < HQ)
+            hdone[hd_tail++ % HQ] = r;
+    }
+    pthread_mutex_unlock(&hmu);
+    return NULL;
+}
+
+static void print_meta(const struct hres *r)
+{
+    printf("{\"ts\":0,\"cgroup\":%llu,\"pid\":%u,\"ppid\":%u,\"comm\":\"\","
+           "\"syscall\":\"execve_meta\",\"path\":null,\"flags\":null,\"dest\":null,"
+           "\"exec_ts\":%llu,\"hash\":", r->j.cgroup, r->j.pid, r->j.ppid, r->j.ts);
+    if (r->hex[0])
+        printf("\"%s\"", r->hex);
+    else
+        fputs("null", stdout);
+    printf(",\"hash_status\":\"%s\",\"ret\":0,\"lineage_root\":%u}\n", r->status, r->j.root);
+}
+
+/* Prints the hashes that are ready. Only the main thread writes to stdout. */
+static void drain_hashes(void)
+{
+    struct hres r;
+
+    for (;;) {
+        pthread_mutex_lock(&hmu);
+        if (hd_head == hd_tail) {
+            pthread_mutex_unlock(&hmu);
+            fflush(stdout);
+            return;
+        }
+        r = hdone[hd_head++ % HQ];
+        pthread_mutex_unlock(&hmu);
+        print_meta(&r);
+    }
+}
+
+/* Queue a hash job for a successful exec; if the queue is full or hashing is off, say so
+ * at once rather than delay the record stream. */
+static void submit_hash(const struct ap_event *e)
+{
+    struct hjob j = { .ts = e->ts, .cgroup = e->cgroup, .ino = e->xi.ino, .size = e->xi.size,
+                      .mtime = e->xi.mtime, .pid = e->pid, .ppid = e->ppid,
+                      .dev = e->xi.dev, .root = e->lineage_root };
+    int queued = 0;
+
+    if (hash_enabled && hash_thread_started) {
+        pthread_mutex_lock(&hmu);
+        if (hq_tail - hq_head < HQ) {
+            hq[hq_tail++ % HQ] = j;
+            queued = 1;
+            pthread_cond_signal(&hcv);
+        }
+        pthread_mutex_unlock(&hmu);
+    }
+    if (!queued) {
+        struct hres r = { .j = j };
+
+        snprintf(r.status, sizeof(r.status), "skipped");
+        hash_skipped++;
+        print_meta(&r);
+    }
+}
+
+static void hash_start(void)
+{
+    if (hash_enabled && !pthread_create(&hash_thread, NULL, hash_main, NULL))
+        hash_thread_started = 1;
+}
+
+static void hash_finish(void)
+{
+    if (!hash_thread_started)
+        return;
+    pthread_mutex_lock(&hmu);
+    hash_stop = 1;
+    pthread_cond_signal(&hcv);
+    pthread_mutex_unlock(&hmu);
+    pthread_join(hash_thread, NULL);
+    hash_thread_started = 0;
+    drain_hashes();
+}
+
+static const char b64tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void json_b64(const char *s, size_t n)
+{
+    size_t i;
+
+    putchar('"');
+    for (i = 0; i < n; i += 3) {
+        unsigned int v = (unsigned char)s[i] << 16 | (i + 1 < n ? (unsigned char)s[i + 1] << 8 : 0) |
+                         (i + 2 < n ? (unsigned char)s[i + 2] : 0);
+
+        putchar(b64tab[v >> 18 & 63]);
+        putchar(b64tab[v >> 12 & 63]);
+        putchar(i + 1 < n ? b64tab[v >> 6 & 63] : '=');
+        putchar(i + 2 < n ? b64tab[v & 63] : '=');
+    }
+    putchar('"');
+}
+
+/* Printable ASCII only (tabs, newlines and bytes >= 0x7f are not): such a string is also
+ * given in base64, so the exact bytes survive. */
+static int plain_ascii(const char *s, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] >= 0x7f)
+            return 0;
+    return 1;
+}
+
+
+/* The execve keys added after the first schema: argument count, exact bytes of non-ASCII
+ * arguments, the executed file, the caller's credentials and session, the parent's name. */
+static void print_exec_fields(const struct ap_event *e)
+{
+    unsigned int i, any = 0;
+    const struct ap_exec_info *x = &e->xi;
+
+    printf(",\"nargs\":%u", x->nargs);
+    for (i = 0; i < e->argc && i < AP_MAX_ARGS; i++) {
+        size_t n = strnlen(e->argv[i], AP_ARG_LEN);
+
+        if (plain_ascii(e->argv[i], n))
+            continue;
+        fputs(any ? "," : ",\"argv_b64\":{", stdout);
+        printf("\"%u\":", i);
+        json_b64(e->argv[i], n);
+        any = 1;
+    }
+    if (any)
+        putchar('}');
+    if (x->ino)
+        printf(",\"inode\":%llu,\"dev\":%llu,\"size\":%llu,\"mtime\":%llu",
+               x->ino, user_dev(x->dev), x->size, x->mtime);
+    printf(",\"euid\":%u,\"loginuid\":%d,\"caps\":\"0x%llx\",\"sid\":%u,\"tty\":",
+           x->euid, (int)x->loginuid, x->caps, x->sid);
+    json_str(x->tty, strnlen(x->tty, sizeof(x->tty)));
+    fputs(",\"pcomm\":", stdout);
+    json_str(x->pcomm, strnlen(x->pcomm, sizeof(x->pcomm)));
+}
+
 static void print_event(const struct ap_event *e)
 {
     unsigned int i;
@@ -442,6 +806,7 @@ static void print_event(const struct ap_event *e)
         }
         printf("],\"cont\":%u,\"truncated\":%s,\"ret\":%lld",
                e->cont, e->truncated ? "true" : "false", e->ret);
+        print_exec_fields(e);
         break;
     case AP_EV_CONNECT:
         if (e->net) {
@@ -495,6 +860,10 @@ static void print_chunk(const struct ap_chunk *c)
            "\"exec_ts\":%llu,\"arg\":%u,\"chunk\":%u,\"last\":%s,\"data\":",
            c->cgroup, c->pid, c->ppid, c->exec_ts, c->arg, c->chunk, c->last ? "true" : "false");
     json_str(c->data, n);
+    if (!plain_ascii(c->data, n)) {
+        fputs(",\"data_b64\":", stdout);
+        json_b64(c->data, n);
+    }
     printf(",\"ret\":%lld,\"lineage_root\":%u}\n", c->ret, c->lineage_root);
 }
 
@@ -515,6 +884,8 @@ static int handle_event(void *ctx, void *data, size_t size)
         if (e->argc <= AP_MAX_ARGS &&
             size >= offsetof(struct ap_event, argv) + (size_t)e->argc * AP_ARG_LEN)
             print_event(e);
+        if (e->kind == AP_EV_EXECVE && e->ret == 0)
+            submit_hash(e);
     }
     fflush(stdout);
     return 0;
@@ -558,6 +929,7 @@ static void report_drops(int map_fd, int ncpus, unsigned long long *prev)
         fprintf(stderr, " %s=%llu(+%llu)", drop_names[why], total[why], total[why] - prev[why]);
         prev[why] = total[why];
     }
+    fprintf(stderr, " hash_skipped=%llu", hash_skipped);
     fputc('\n', stderr);
     free(vals);
 }
@@ -1208,7 +1580,7 @@ static void watchdog_tick(int drops_fd)
            "\"drops\":{", ktime_ns(), ++wd.seq, wd.interval, wd.restarts);
     for (why = 0; why < AP_NDROP; why++)
         printf("%s\"%s\":%llu", why ? "," : "", drop_names[why], total[why]);
-    printf("},\"prog_runs\":%llu}\n", runs);
+    printf("},\"prog_runs\":%llu,\"hash_skipped\":%llu}\n", runs, hash_skipped);
     fflush(stdout);
 }
 
@@ -1259,6 +1631,10 @@ int main(int argc, char **argv)
             egress_specs[n_egress++] = argv[++i];
         } else if (!strcmp(argv[i], "--paths") && i + 1 < argc) {
             paths_file = argv[++i];
+        } else if (!strcmp(argv[i], "--no-hash")) {
+            hash_enabled = 0;
+        } else if (!strcmp(argv[i], "--hash-max") && i + 1 < argc) {
+            hash_max = strtoull(argv[++i], NULL, 10) << 20;
         } else if (!strcmp(argv[i], "--docker-clients")) {
             docker_clients = 1;
         } else if (!strcmp(argv[i], "--siblings-map") && i + 1 < argc) {
@@ -1455,13 +1831,15 @@ ready:
         fprintf(stderr, "collector: pinned at %s%s\n", wd.dir, adopting ? " (adopted)" : "");
     if (adopting)
         emit_fault("adopted", "loader restart %llu: took over the pinned sensor", wd.restarts);
+    hash_start();
     printf("collector-ready\n");
     fflush(stdout);
     next_hb = now_sec();
 
     while (!stop_requested) {
-        int n = ring_buffer__poll(rb, 100);
+        int n = ring_buffer__poll(rb, 20);
 
+        drain_hashes();
         if (n == -EINTR)
             break;
         if (n < 0) {
@@ -1477,6 +1855,7 @@ ready:
             next_hb = now_sec() + wd.interval;
         }
     }
+    hash_finish();
     report_drops(drops_fd, ncpus, prev_drops);
     err = 0;
 
@@ -1485,7 +1864,8 @@ ready:
 usage:
     fprintf(stderr, "usage: %s [--enforce [--rules docker-sock,mount,nsenter,kmod,open-by-handle,"
             "ptrace,bpf,self,net-egress] [--block-nsenter]] [--siblings-map PATH] [--docker-clients]\n"
-            "          [--allow-egress CIDR[:PORT[-PORT]]]... [--paths FILE]\n"
+            "          [--allow-egress CIDR[:PORT[,PORT-PORT]]]... [--paths FILE]\n"
+            "          [--no-hash] [--hash-max MiB]\n"
             "          [--pin-dir DIR] [--heartbeat SECS] [--fork-rate N] [cgroup-id]\n"
             "       %s --unpin [--pin-dir DIR]\n", argv[0], argv[0]);
     return 2;

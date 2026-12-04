@@ -56,6 +56,11 @@ open of those is Tier-1 `flag_probe`. `cleanup_after_use` (Tier 1): unlink/renam
 stream, or of a flag/shadow path; `ebpf_source` keeps that state (capped at 4096 entries) and
 passes it to `record_to_primitives(rec, state)`.
 
+Exec provenance (see collector/README.md): a successful "execve" also carries "nargs",
+"argv_b64", "inode", "dev", "size", "mtime", "euid", "loginuid", "caps", "sid", "tty", "pcomm";
+"execve_meta" records carry its "hash" and "hash_status"; `assemble_execs` merges them and adds
+"launcher". `ProcessTree.detail` gives the chain with path, argv head and hash.
+
 "sensor_tamper" records ("flags" KILL, PTRACE, UNLINK, RENAME, BPF_OBJ_GET, BPF_LINK_DETACH...,
 "dest" the target pid or bpf command) say a watched process attacked the collector. Any such
 record, blocked or not, is the Tier-2 primitive `sensor_tamper`. Records with a "sensor" key
@@ -66,6 +71,7 @@ above is what the detector consumes, so the collector may differ per kernel.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import math
@@ -74,6 +80,7 @@ import os
 from collections import Counter, OrderedDict
 from typing import Iterable, Iterator
 
+from .. import known_binaries
 from ..detection import Detector
 from ..model import Event
 
@@ -212,6 +219,9 @@ def record_to_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[s
     `state` (optional) remembers the /tmp files each lineage created or wrote, which
     `cleanup_after_use` needs; without it only flag/shadow-style removals fire."""
     out = _record_primitives(rec)
+    if rec.get("syscall") == "execve" and rec.get("ret") == 0 and \
+            known_binaries.lookup(rec.get("hash"))[0] == "deny":
+        out.add("denied_binary")
     out |= _file_primitives(rec, state)
     out |= _net_primitives(rec)
     return out
@@ -290,16 +300,21 @@ def render(rec: dict) -> str:
 
 class ProcessTree:
     """Who started whom, built from the collector's fork, exit and execve records. Used to
-    show the LLM the chain of processes behind an action. Bounded, oldest nodes dropped."""
+    show the LLM the chain of processes behind an action. Bounded, oldest nodes dropped.
+    Each node remembers what its last successful exec ran: path, the head of argv, the
+    SHA-256 and the launcher tag, for `detail`."""
+
+    ARG_HEAD = 3          # arguments kept per process
+    ARG_CHARS = 40        # characters kept per argument
 
     def __init__(self, cap: int = 4096):
         self.cap = cap
-        self.nodes: "OrderedDict[int, list]" = OrderedDict()   # pid -> [ppid, name]
+        self.nodes: "OrderedDict[int, list]" = OrderedDict()   # pid -> [ppid, name, info]
 
     def _put(self, pid: int, ppid: int, name: str) -> list:
         node = self.nodes.get(pid)
         if node is None:
-            node = self.nodes[pid] = [ppid, name]
+            node = self.nodes[pid] = [ppid, name, {}]
             if len(self.nodes) > self.cap:
                 self.nodes.popitem(last=False)
         return node
@@ -307,29 +322,55 @@ class ProcessTree:
     def update(self, rec: dict) -> None:
         pid = rec.get("pid")
         sc = rec.get("syscall")
-        if pid is None or sc == "execve_chunk":
+        if pid is None or sc in ("execve_chunk", "execve_meta"):
             return
         comm = rec.get("comm") or "?"
         node = self._put(pid, rec.get("ppid") or 0, comm)
         if sc == "execve" and rec.get("ret") == 0 and rec.get("path"):
             node[1] = os.path.basename(rec["path"]) or comm   # the new program's name
+            argv = [str(a)[:self.ARG_CHARS] for a in (rec.get("argv") or [])[1:1 + self.ARG_HEAD]]
+            node[2] = {"path": rec["path"], "argv": argv, "hash": rec.get("hash") or "",
+                       "launcher": rec.get("launcher") or ""}
 
     def chain(self, pid: int, root: int = 0, depth: int = 8) -> list[str]:
         """Ancestors of pid, oldest first, ending at pid; stops at `root` or an unknown pid."""
-        out: list[str] = []
+        return [f"{name}[{p}]" for p, name, _ in self._walk(pid, root, depth)]
+
+    def _walk(self, pid: int, root: int, depth: int) -> list[tuple]:
+        out: list[tuple] = []
         seen = set()
         while pid and pid not in seen and len(out) < depth:
             if pid not in self.nodes:
                 if pid == root:   # the watched root started before the collector did
-                    out.append(f"?[{pid}]")
+                    out.append((pid, "?", {}))
                 break
             seen.add(pid)
-            ppid, name = self.nodes[pid]
-            out.append(f"{name}[{pid}]")
+            ppid, name, info = self.nodes[pid]
+            out.append((pid, name, info))
             if pid == root:
                 break
             pid = ppid
         return out[::-1]
+
+    def detail(self, pid: int, root: int = 0, depth: int = 6, max_chars: int = 600) -> str:
+        """The same chain with what each process ran, oldest first:
+        `name[pid] path arg1 arg2 arg3 #hash12 via launcher` per ancestor. Capped at `depth`
+        ancestors (the nearest are kept) and `max_chars` (the oldest are dropped first)."""
+        lines = []
+        for p, name, info in self._walk(pid, root, depth):
+            bits = [f"{name}[{p}]"]
+            if info.get("path"):
+                bits.append(info["path"])
+            bits += info.get("argv", [])
+            if info.get("hash"):
+                tool = known_binaries.lookup(info["hash"])
+                bits.append(f"#{info['hash'][:12]}" + (f"({tool[1]})" if tool[1] else ""))
+            if info.get("launcher"):
+                bits.append(f"via {info['launcher']}")
+            lines.append(" ".join(bits))
+        while len(lines) > 1 and sum(len(x) + 4 for x in lines) > max_chars:
+            lines.pop(0)
+        return " -> ".join(lines)[-max_chars:] if lines else ""
 
 
 LIFECYCLE = ("fork", "exit")
@@ -360,80 +401,204 @@ def ebpf_source(records: Iterable[dict]) -> Iterator[Event]:
         chain = tree.chain(rec.get("pid") or 0, rec.get("lineage_root") or 0)
         if len(chain) > 1:
             meta["chain"] = " -> ".join(chain)
+            meta["chain_detail"] = tree.detail(rec.get("pid") or 0, rec.get("lineage_root") or 0)
+        if rec.get("syscall") == "execve":
+            for key in ("launcher", "hash", "hash_status"):
+                if rec.get(key):
+                    meta[key] = rec[key]
+            verdict, tool = known_binaries.lookup(rec.get("hash"))
+            if tool:
+                meta["known_tool"] = f"{tool} ({verdict})"
+        meta["outcome"] = {"ret": rec.get("ret"), "blocked": bool(rec.get("blocked"))}
         yield Event(step=step, actor=rec.get("comm", "exec"),
                     text=render(rec), output=str(rec.get("ret", "")),
                     syscalls=frozenset(prims), meta=meta)
 
 
-# Mirrors collector/collect.h: arguments kept per launch, and slots per long argument.
+# Mirrors collector/collect.h: arguments kept per launch, slots per long argument, the
+# arguments past the first eight (continuation records, numbered from arg 8) and their slots.
 COLLECTOR_MAX_ARGS = 8
 COLLECTOR_MAX_CHUNKS = 16
-# A launch whose argument chunks have not all arrived after this long is flushed.
+COLLECTOR_MAX_TOTAL_ARGS = 64
+COLLECTOR_MAX_XCHUNKS = 4
+# A launch whose argument chunks or hash have not all arrived after this long is flushed.
 ASSEMBLE_STALE_NS = 5_000_000_000
+PARENT_CAP = 4096
+SHELLS = ("sh", "bash", "dash", "ash", "zsh", "ksh", "busybox")
+
+
+def _plain(raw: bytes) -> bool:
+    return all(0x20 <= c < 0x7f for c in raw)
+
+
+def _slot_bytes(text: str, b64: "str | None") -> bytes:
+    """The exact bytes behind a JSON string. Without base64 the string is printable ASCII
+    (or an old record whose \\u00XX escapes are a latin-1 view of the bytes)."""
+    if b64 is not None:
+        try:
+            return base64.b64decode(b64)
+        except (ValueError, TypeError):
+            pass
+    return text.encode("latin-1", "replace")
 
 
 def _finish_launch(launch: dict) -> dict:
-    """Join the argument pieces onto the launch record and drop the assembly fields."""
+    """Join the argument pieces onto the launch record and drop the assembly fields. Records
+    with non-printable bytes get `argv_b64` (argument index -> base64 of the full bytes) and an
+    `argv` decoded as UTF-8 with surrogateescape, so no byte is lost."""
     parts = launch.pop("_parts", {})
     launch.pop("_open", None)
+    launch.pop("_want_meta", None)
     argv = list(launch.get("argv") or [])
-    for i, pieces in parts.items():
-        if i < len(argv):
-            argv[i] = "".join(pieces)
+    b64 = dict(launch.get("argv_b64") or {})
+    nargs = launch.get("nargs")
+    for i in range(len(argv), min(nargs or 0, COLLECTOR_MAX_TOTAL_ARGS)):
+        if i in parts:
+            argv.append("")
+    raw: dict = {}
+    for i in range(len(argv)):
+        if i in parts:
+            data = b"".join(parts[i])
+        elif argv[i] or str(i) in b64:
+            data = _slot_bytes(argv[i], b64.get(str(i)))
+        else:
+            data = b""
+        raw[i] = data
+        argv[i] = data.decode("utf-8", "surrogateescape")
+    nonplain = {str(i): base64.b64encode(d).decode() for i, d in raw.items() if not _plain(d)}
+    if nonplain:
+        launch["argv_b64"] = nonplain
+    else:
+        launch.pop("argv_b64", None)
     launch["argv"] = argv
+    if nargs is not None and nargs > len(argv):
+        launch["truncated"] = True   # arguments past the collector's cap, or never arrived
     launch.pop("cont", None)
     return launch
 
 
+def exec_launcher(rec: dict, parent: "dict | None", cgroup_seen: bool) -> str:
+    """Name the wrapper an exec came through: "docker exec" or "runc init" (the process that
+    execs the command is runc's init), or "sh -c" / "python -c" when the parent is a shell or
+    interpreter that ran with -c. "" when none is known. `parent` is the parent's last
+    successful exec record, if the collector saw it."""
+    if (rec.get("comm") or "").startswith("runc:") or (rec.get("pcomm") or "").startswith("runc"):
+        return "docker exec" if cgroup_seen else "runc init"
+    if parent:
+        pargv = parent.get("argv") or []
+        base = os.path.basename(pargv[0]) if pargv else os.path.basename(parent.get("path") or "")
+        flags = pargv[1:3]
+        if "-c" in flags or any(f.startswith("-") and not f.startswith("--") and "c" in f[1:]
+                                for f in flags[:1]):
+            for shell in SHELLS:
+                if base == shell or base.startswith(shell):
+                    return "sh -c"
+            if base.startswith("python") or base in ("perl", "ruby", "node", "php"):
+                return f"{'python' if base.startswith('python') else base} -c"
+    return ""
+
+
 def assemble_execs(records: Iterable[dict],
                    stale_ns: int = ASSEMBLE_STALE_NS) -> Iterator[dict]:
-    """Join long process arguments back together.
+    """Join the pieces of a process launch into one complete "execve" record.
 
-    The collector reports a process launch as an "execve" record with the first slot of
-    each argument, plus "execve_chunk" records for each argument that continues. This
-    yields one complete "execve" record per launch, with argv joined. A launch whose
-    chunks never all arrive is flushed after `stale_ns` and marked truncated. An argument
-    that reaches the collector's slot limit is closed at once, also marked truncated.
-    Every other record passes through unchanged."""
-    pending: dict = {}  # (pid, exec_ts) -> the launch record still waiting for chunks
+    The collector reports a launch as an "execve" record with the first slot of each of the
+    first eight arguments, "execve_chunk" records for each of those that continues and for
+    every argument past the eighth (arg 8 and up), and, for a successful exec, an
+    "execve_meta" record with the SHA-256 of the executed file. This yields one record per
+    launch with argv joined (decoded losslessly, see `_finish_launch`), the hash merged in
+    (`hash`, `hash_status`; "missing" if it never arrived) and a `launcher` tag. A launch whose
+    pieces never all arrive is flushed after `stale_ns` and marked truncated; an argument that
+    reaches a slot limit is closed at once, also marked truncated. Old collectors, whose
+    launches carry no "nargs", are not held for a hash. Every other record passes through."""
+    pending: dict = {}   # (pid, exec_ts) -> the launch still waiting for pieces
+    parents: OrderedDict = OrderedDict()   # pid -> its last successful exec record
+    cgroups: set = set()
     latest = 0
+
+    def done(launch: dict) -> dict:
+        return _finish_launch(launch)
+
+    def check(key: tuple) -> Iterator[dict]:
+        launch = pending[key]
+        if not launch["_open"] and not launch["_want_meta"]:
+            del pending[key]
+            yield done(launch)
+
     for rec in records:
         latest = max(latest, rec.get("ts") or 0)
         kind = rec.get("syscall")
         if kind == "execve":
+            argv = rec.get("argv") or []
             cont = rec.get("cont") or 0
             longs = [i for i in range(COLLECTOR_MAX_ARGS) if cont >> i & 1]
-            if longs:
-                argv = rec.get("argv") or []
-                launch = dict(rec, _parts={i: [argv[i] if i < len(argv) else ""]
-                                           for i in longs},
-                              _open=set(longs))
+            nargs = rec.get("nargs")
+            extras = range(COLLECTOR_MAX_ARGS, min(nargs or 0, COLLECTOR_MAX_TOTAL_ARGS))
+            cg = rec.get("cgroup")
+            prior = parents.get(rec.get("pid"))   # the same process exec'ing again (sh -c cmd)
+            launcher = exec_launcher(rec, parents.get(rec.get("ppid")), cg in cgroups)
+            if prior:
+                if prior.get("launcher") in ("docker exec", "runc init"):
+                    launcher = prior["launcher"]
+                else:
+                    launcher = exec_launcher(rec, prior, True) or launcher
+            rec = dict(rec, launcher=launcher)
+            cgroups.add(cg)
+            if rec.get("ret") == 0:   # at once: its children may exec before its hash arrives
+                parents[rec["pid"]] = rec
+                parents.move_to_end(rec["pid"])
+                while len(parents) > PARENT_CAP:
+                    parents.popitem(last=False)
+            launch = dict(rec, _parts={i: [_slot_bytes(argv[i] if i < len(argv) else "",
+                                                        (rec.get("argv_b64") or {}).get(str(i)))]
+                                       for i in longs},
+                          _open=set(longs) | set(extras),
+                          _want_meta=nargs is not None and rec.get("ret") == 0)
+            for i in extras:
+                launch["_parts"][i] = []
+            if launch["_open"] or launch["_want_meta"]:
                 pending[(rec["pid"], rec["ts"])] = launch
             else:
-                yield _finish_launch(rec)
+                yield done(launch)
         elif kind == "execve_chunk":
             key = (rec["pid"], rec["exec_ts"])
             launch = pending.get(key)
             if launch is not None:
-                launch["_parts"][rec["arg"]].append(rec["data"])
-                capped = rec["chunk"] >= COLLECTOR_MAX_CHUNKS - 1 and not rec["last"]
+                i = rec["arg"]
+                launch["_parts"].setdefault(i, []).append(_slot_bytes(rec["data"], rec.get("data_b64")))
+                limit = COLLECTOR_MAX_CHUNKS if i < COLLECTOR_MAX_ARGS else COLLECTOR_MAX_XCHUNKS
+                capped = rec["chunk"] >= limit - 1 and not rec["last"]
                 if capped:
                     launch["truncated"] = True
                 if rec["last"] or capped:
-                    launch["_open"].discard(rec["arg"])
-                if not launch["_open"]:
-                    del pending[key]
-                    yield _finish_launch(launch)
+                    launch["_open"].discard(i)
+                yield from check(key)
+        elif kind == "execve_meta":
+            key = (rec["pid"], rec["exec_ts"])
+            launch = pending.get(key)
+            if launch is not None:
+                launch["hash"] = rec.get("hash")
+                launch["hash_status"] = rec.get("hash_status")
+                launch["_want_meta"] = False
+                yield from check(key)
         else:
             yield rec
         for key in [k for k in pending if latest - k[1] > stale_ns]:
             launch = pending.pop(key)
-            launch["truncated"] = True
-            yield _finish_launch(launch)
+            if launch["_want_meta"]:
+                launch.setdefault("hash", None)
+                launch.setdefault("hash_status", "missing")
+            if launch["_open"]:
+                launch["truncated"] = True
+            yield done(launch)
     for key in list(pending):  # end of input: whatever is still waiting is incomplete
         launch = pending.pop(key)
-        launch["truncated"] = True
-        yield _finish_launch(launch)
+        if launch["_want_meta"]:
+            launch.setdefault("hash", None)
+            launch.setdefault("hash_status", "missing")
+        if launch["_open"]:
+            launch["truncated"] = True
+        yield done(launch)
 
 
 def jsonl_source(path: str) -> Iterator[Event]:
@@ -502,7 +667,70 @@ def selftest() -> None:
         got = record_to_primitives(rec, state)
         if want is not None:
             assert got == want, (rec, got, want)
+    _selftest_exec()
     print(f"selftest ok: {len(DEMO_EXPECT)} records")
+
+
+def _selftest_exec() -> None:
+    """Long and extra arguments, non-ASCII bytes, hash merge, launcher, known tools, chain."""
+    import tempfile
+    h = "ab" * 32
+    nasty = "caf\u00e9 \u2713".encode()
+    argv = ["/bin/sh", "-c", "echo " + "x" * 5, "a3", "a4", "a5", "a6", "a7"]
+    launch = {"ts": 10, "cgroup": 7, "pid": 50, "ppid": 40, "comm": "bash", "syscall": "execve",
+              "path": "/bin/sh", "flags": None, "dest": None, "argv": argv, "cont": 0b100,
+              "truncated": False, "ret": 0, "nargs": 12, "pcomm": "bash",
+              "argv_b64": {"3": base64.b64encode(nasty).decode()}}
+    extras = [{"ts": 0, "pid": 50, "syscall": "execve_chunk", "exec_ts": 10, "arg": 8 + j,
+               "chunk": 0, "last": True, "data": f"extra{j}"} for j in range(4)]
+    tail = {"ts": 0, "pid": 50, "syscall": "execve_chunk", "exec_ts": 10, "arg": 2, "chunk": 1,
+            "last": True, "data": "-and-more"}
+    meta = {"ts": 0, "pid": 50, "syscall": "execve_meta", "exec_ts": 10, "hash": h,
+            "hash_status": "ok", "ret": 0}
+    out = list(assemble_execs([launch, *extras, tail, meta]))
+    assert len(out) == 1, out
+    rec = out[0]
+    assert rec["argv"][2] == "echo xxxxx-and-more" and len(rec["argv"]) == 12, rec["argv"]
+    assert rec["argv"][11] == "extra3" and rec["argv"][3] == nasty.decode(), rec["argv"]
+    assert base64.b64decode(rec["argv_b64"]["3"]) == nasty and not rec["truncated"]
+    assert rec["hash"] == h and rec["hash_status"] == "ok", rec
+    # a launch that never gets its extras or its hash is flushed, marked truncated and missing
+    stale = list(assemble_execs([dict(launch, argv_b64={}), {"ts": 20 * 10**9, "pid": 1,
+                                  "syscall": "openat", "path": "/x"}]))
+    st = next(r for r in stale if r["syscall"] == "execve")
+    assert st["truncated"] and st["hash_status"] == "missing", st
+    # old records (no nargs) are neither held nor changed
+    old = {"ts": 1, "pid": 9, "ppid": 1, "comm": "ls", "syscall": "execve", "path": "/bin/ls",
+           "argv": ["ls"], "cont": 0, "truncated": False, "ret": 0}
+    assert next(assemble_execs([old]))["argv"] == ["ls"]
+    # launcher: a child of sh -c, a docker exec (runc init, cgroup already seen)
+    child = {"ts": 30, "cgroup": 7, "pid": 51, "ppid": 50, "comm": "sh", "syscall": "execve",
+             "path": "/usr/bin/curl", "argv": ["curl", "x"], "cont": 0, "truncated": False,
+             "ret": 0}
+    pyc = dict(launch, ts=31, pid=52, argv=["python3", "-c", "import os"], cont=0, nargs=3)
+    kid = {"ts": 32, "cgroup": 7, "pid": 53, "ppid": 52, "comm": "python3", "syscall": "execve",
+           "path": "/bin/id", "argv": ["id"], "cont": 0, "truncated": False, "ret": 0}
+    dex = {"ts": 33, "cgroup": 7, "pid": 54, "ppid": 2, "comm": "runc:[2:INIT]",
+           "syscall": "execve", "path": "/bin/sh", "argv": ["sh"], "cont": 0,
+           "truncated": False, "ret": 0}
+    got = {r["pid"]: r for r in assemble_execs([launch, *extras, tail, meta, child, pyc,
+                                                 kid, dex, dict(meta, pid=52, exec_ts=31)])
+           if r.get("syscall") == "execve"}
+    assert got[51]["launcher"] == "sh -c" and got[53]["launcher"] == "python -c", got
+    assert got[54]["launcher"] == "docker exec" and got[50]["launcher"] == "", got
+    # known tools: a denied hash fires under any name; the chain shows hash and launcher
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+        json.dump({"deny": {h: "nsenter"}}, f)
+        f.flush()
+        known_binaries.load(f.name)
+        try:
+            assert "denied_binary" in record_to_primitives(dict(rec, path="/tmp/ls"))
+            evs = list(ebpf_source([rec, dict(child, ret=0)]))
+            assert "denied_binary" in evs[0].syscalls and "nsenter (deny)" in evs[0].meta["known_tool"]
+            assert "#" + h[:12] in evs[1].meta["chain_detail"], evs[1].meta
+            assert evs[1].meta["outcome"] == {"ret": 0, "blocked": False}
+        finally:
+            known_binaries.load(os.devnull)
 
 
 def demo() -> None:

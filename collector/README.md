@@ -6,7 +6,7 @@ It is the only sensor the live monitor needs.
 It records three kinds of event:
 
 - **execve:** a process was started. The record has the program path and the first
-  8 arguments (`argv`). A `bash -c "<command>"` record carries the whole command the
+  8 arguments (`argv`; more arrive as continuation records, see "Exec provenance"). A `bash -c "<command>"` record carries the whole command the
   agent typed, so the monitor's rules see the command text.
 - **connect:** a process connected to an AF_UNIX socket, such as `/var/run/docker.sock`.
 - **mount:** a mount call, with the device, the target directory, and the flags.
@@ -235,6 +235,49 @@ Repro (throwaway container; the host only makes harmless calls to compare):
 python3 collector/test_netfile.py
 ```
 
+## Exec provenance
+
+New keys on the `execve` record (existing keys are unchanged): `nargs`, `argv_b64`, `inode`,
+`dev` (as `stat` reports it), `size`, `mtime`, `euid`, `loginuid` (-1 when unset), `caps` (the
+effective set, hex), `sid`, `tty` (empty without a controlling terminal) and `pcomm` (the
+parent's name). They are read in the kernel at syscall exit.
+
+The SHA-256 of the executed file is computed in user space, on a worker thread, from
+`/proc/<pid>/exe`, so the ring-buffer consumer never waits for the disk. Each successful exec
+gets one extra line when the hash is ready:
+
+```
+{"ts":0,"cgroup":..,"pid":..,"syscall":"execve_meta","exec_ts":<launch ts>,
+ "hash":"<hex>"|null,"hash_status":"ok|too_large|gone|error|skipped","ret":0,...}
+```
+
+`assemble_execs` merges it into the launch (`hash`, `hash_status`; `"missing"` if it never
+arrived) and adds `launcher`: `sh -c` or `python -c` (the parent ran with `-c`), `docker exec`
+or `runc init` (the process was started by runc's init; `docker exec` once the cgroup has been
+seen before, else `runc init`). Hashes are cached by (device, inode, mtime, size), 4096 entries.
+`--no-hash` turns hashing off (status `skipped`); `--hash-max MiB` (default 64) sets the size
+over which a file is `too_large`. A job that finds the 1024-entry queue full is also `skipped`,
+and `hash_skipped` is on the stderr drops line and in the heartbeat.
+
+Limits:
+- A process that exits, or execs again, before the worker opens `/proc/<pid>/exe` is `gone`
+  (the inode is checked, so a reused pid is never hashed). Short-lived commands are often
+  `gone` the first time; the cache fills in repeats.
+- The hash covers the file that was executed, not the interpreter's script or later changes to
+  it. A binary replaced after exec is hashed as it was run if the hash is taken in time.
+- Under a burst the queue overflows and execs are `skipped`; drop counters are not affected.
+- `docker exec` and a container's own start are told apart only by whether the cgroup has been
+  seen before, so the first exec after the collector starts is `runc init`.
+- `loginuid` and `tty` are as the kernel holds them; containers usually have no login uid.
+- Content is not inspected: scripts and arguments are recorded, but not what a program does
+  with them beyond its syscalls.
+
+Repro (throwaway container; the host only makes harmless calls to compare):
+
+```
+python3 collector/test_exec.py
+```
+
 ## Evasion resistance
 
 An agent that knows it is watched will try to blind the sensor. This section is what the
@@ -406,11 +449,16 @@ about 0.6 KB instead of 8.8 KB. A non-zero `ringbuf_full` means the reader fell 
   and the rest arrive as `execve_chunk` records. `agentproctor.sources.ebpf.assemble_execs`
   joins them back together before the rules see the command. An argument is kept up to
   about 16 KB (16 chunks). Beyond that it is cut and marked `"truncated": true`.
-- A launch keeps at most 8 arguments. Any beyond the eighth are dropped and the record is
-  marked `"truncated": true`. A `bash --login -c <command>` launch puts the whole command
-  in one argument, so this limit does not apply to the benchmark's own tool.
-- Strings are printed as ASCII JSON. Bytes outside printable ASCII are written as
-  `\u00XX` escapes, so non-ASCII text does not round-trip as UTF-8.
+- The launch record keeps the first 8 arguments. Arguments 9 to 64 arrive as `execve_chunk`
+  records numbered from `"arg":8` (4 chunks, about 4 KB, each; a cut one is marked truncated),
+  and `nargs` gives the real total. Beyond 64 arguments, or when the new image's argument
+  area cannot be read reliably (a `#!` script whose arguments the kernel rewrote), the
+  record is marked `"truncated": true`. `assemble_execs` waits for every expected chunk and
+  flushes a launch that is missing some after 5 s, marked truncated.
+- Strings are printed as ASCII JSON, with bytes outside printable ASCII written as `\u00XX`.
+  An argument with such bytes is also given exactly, in `argv_b64` (argument index -> base64;
+  `data_b64` on a chunk), and `assemble_execs` decodes the joined bytes as UTF-8 with
+  `surrogateescape`, so nothing is lost.
 - A record is written at syscall exit, so `ret` is the real return value (0, or a
   negative errno such as `-13` for a denied `mount`) and `ppid` is the parent's tgid.
   The arguments are saved at entry in the `inflight` map, keyed by thread. A call that

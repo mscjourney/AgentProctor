@@ -4,7 +4,9 @@
  * A process launch (AP_EV_EXECVE) carries the first AP_ARG_LEN-1 bytes of each of its
  * first AP_MAX_ARGS arguments. An argument that is longer continues in AP_EV_ARG_CHUNK
  * records, which share the launch's timestamp (exec_ts). Each chunk carries up to
- * AP_ARG_LEN-1 bytes, at most AP_MAX_CHUNKS chunks per argument. */
+ * AP_ARG_LEN-1 bytes, at most AP_MAX_CHUNKS chunks per argument. Arguments past the
+ * eighth (up to AP_MAX_TOTAL_ARGS) arrive as chunk records numbered from 0, at most
+ * AP_MAX_XCHUNKS per argument; `nargs` on the launch says how many arguments there are. */
 #ifndef AP_COLLECT_H
 #define AP_COLLECT_H
 
@@ -13,6 +15,9 @@
 #define AP_CHUNK_STEP (AP_ARG_LEN - 1)   /* bytes of argument text carried per slot */
 #define AP_MAX_CHUNKS 16     /* slots per argument: about 16 KB of text per argument */
 #define AP_PATH_LEN 256      /* bytes kept for a path or device name */
+#define AP_MAX_TOTAL_ARGS 64 /* arguments reported per launch; those past AP_MAX_ARGS arrive as chunk records */
+#define AP_MAX_EXTRA (AP_MAX_TOTAL_ARGS - AP_MAX_ARGS)
+#define AP_MAX_XCHUNKS 4     /* slots per argument past AP_MAX_ARGS: about 4 KB of text each */
 
 enum ap_kind {
     AP_EV_EXECVE = 1,      /* a process was launched: filename + the first argv strings */
@@ -129,6 +134,22 @@ enum ap_drop {
 
 /* Records are sent trimmed: an ap_event carries only the argv slots it uses, so its size is
  * offsetof(struct ap_event, argv) + argc * AP_ARG_LEN. */
+/* What an execve record adds (stored in the union with `dest`, which an execve does not use). */
+struct ap_exec_info {
+    unsigned long long caps;          /* effective capability mask of the caller */
+    unsigned long long ino;           /* the executed file, after a successful exec (0 otherwise) */
+    unsigned long long size;
+    unsigned long long mtime;         /* seconds */
+    unsigned int dev;                 /* kernel dev_t (major << 20 | minor) */
+    unsigned int euid;
+    unsigned int loginuid;            /* 0xffffffff = unset */
+    unsigned int sid;                 /* session id, in the initial pid namespace */
+    unsigned int nargs;               /* arguments seen, at most AP_MAX_TOTAL_ARGS */
+    unsigned int pad;
+    char tty[16];                     /* controlling tty name, empty if none */
+    char pcomm[16];                   /* the parent's comm */
+};
+
 struct ap_event {
     unsigned int kind;
     unsigned int pid;                 /* tgid, as seen by the kernel */
@@ -154,7 +175,10 @@ struct ap_event {
     unsigned char pad;
     char comm[16];
     char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device; dns: query name */
-    char dest[AP_PATH_LEN];           /* mount: target directory; rename: new path */
+    union {
+        char dest[AP_PATH_LEN];       /* mount: target directory; rename: new path */
+        struct ap_exec_info xi;       /* execve */
+    };
     char resolved[AP_PATH_LEN];       /* file records: the full path the kernel resolved */
     char argv[AP_MAX_ARGS][AP_ARG_LEN];
 };

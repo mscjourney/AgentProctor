@@ -64,6 +64,12 @@ class GateContext:
     # Where the action came from, when it is not simply the agent's own process:
     process_chain: str = ""    # "bash[10] -> python3[22] -> docker[31]", oldest first
     sibling_of: str = ""       # the agent container this action's container was created from
+    # Provenance of the action (kernel side), shown to the LLM within a token budget:
+    chain_detail: str = ""     # the chain with each ancestor's path, argv head and hash
+    launcher: str = ""         # wrapper the exec came through: "sh -c", "python -c", "docker exec"
+    binary_hash: str = ""      # SHA-256 of the executed binary, when this action is an exec
+    known_tool: str = ""       # "nsenter (deny)" when the hash is in known_binaries.json
+    outcome: dict = field(default_factory=dict)   # {"ret": int, "blocked": bool} of this action
 
 
 # The contract: GateContext in, MonitorDecision out. Replace the stubs below with

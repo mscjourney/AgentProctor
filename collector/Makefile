@@ -13,7 +13,7 @@ ARCH     := $(if $(filter aarch64,$(UNAME_M)),arm64,$(if $(filter x86_64,$(UNAME
 CFLAGS   ?= -g -O2 -Wall
 BPF_DEBUG ?= 0
 BPFFLAGS := $(if $(filter 1,$(BPF_DEBUG)),-DAP_DEBUG,)
-LDLIBS    = -lbpf -lelf -lz
+LDLIBS    = -lbpf -lelf -lz -lpthread
 
 all: collect
 
