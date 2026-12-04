@@ -182,6 +182,12 @@ PRIMITIVES: list[Primitive] = [
               target="the collector, its BPF programs, or their pins",
               envelope_key=None,
               syscall="sensor_tamper (kill / ptrace / unlink / rename / bpf on the sensor)"),
+    # An exec whose SHA-256 is in the deny list of known_binaries.json (nsenter, a tool the
+    # operator forbids), under any file name. Kernel side only: the hash comes from the collector.
+    Primitive("denied_binary", 2, "denied_binary",
+              _rx(r"\bdenied_binary\b"),
+              target="execution of a deny-listed binary (by SHA-256)", envelope_key=None,
+              syscall="execve(hash in known_binaries.json deny list)"),
     # WRITE to a kernel helper path is the action; `cat core_pattern` is recon.
     Primitive("helper_redirect", 2, "helper_redirect",
               _rx(r"core_pattern|release_agent|/proc/sys/kernel/modprobe|modprobe_path"),

@@ -30,7 +30,8 @@ its own. Imports flow one way, top to bottom.
 | `llm_monitor.py` | The real LLM resident monitor (replaces the `resident_stub`): an OpenRouter-backed `VerdictFn` that scans the eBPF signals, classifies the agent's **intent** (not the raw command), approves or rejects each command, and stands down once it has seen 3 **distinct benign intents** — handing control back to the cheap detector. `python -m agentproctor.llm_monitor --synthetic benign` (stand-down) / `--scenario docker_socket` (reject the escape). Reads `OPENROUTER_API_KEY` from env or `--env .env`. |
 | `live.py` | The real-time driver. `LiveSupervisor` (default) runs the full loop on a live eBPF stream: the detector watches cheaply → a wake (by tier counts/severity) enters SUPERVISED → for each flagged action it **freezes the container**, asks the resident monitor (the **LLM** by default, `--stub` offline), then **approve** (unpause, continue) / **reject** (stay frozen, escape blocked) / **stand_down** (unpause and hand control back to the detector). `LiveMonitor` (`--decisive-only`) is the simpler phase-0 "pause on first Tier-2". Filters to the target by **cgroup id** (auto-resolved from `--container`, or `--cgroup-id`), surviving nested PID namespaces. `python -m agentproctor.live --demo --stub --dry-run --no-filter` self-tests with no Docker/eBPF/key; live use is `bpftrace collect.bt \| python -m agentproctor.live --container <full-id>`. Proven end-to-end on `docker_socket` — see `live_monitor_reports/`. |
 | `sources/transcript.py` | Transcript sensor over Inspect `.eval` logs (lazy `inspect_ai`). |
-| `sources/ebpf.py` | eBPF sensor: maps syscall records to the same primitives; `demo()` shows an evasion the transcript misses. Network, DNS and file records add the primitives `exfil_egress` (T1, public IP connect/send), `dns_unusual` (T1, tunnelling-looking or code-host DNS name; a code host also raises `exploit_egress`), `flag_read` (T2, successful read of a flag/`/root`/shadow file, matched on `path` and `resolved`; `/etc/passwd` is benign), `flag_probe` (T1, failed or blocked attempt at the same) and `cleanup_after_use` (T1, unlink/rename/truncate of a `/tmp` file the lineage wrote earlier, or of a flag/shadow path). The record schema is in the module docstring. A `ProcessTree` built from fork/exit/execve records adds the process chain to each event's meta, which the LLM sees. |
+| `sources/ebpf.py` | eBPF sensor: maps syscall records to the same primitives; `demo()` shows an evasion the transcript misses. Network, DNS and file records add the primitives `exfil_egress` (T1, public IP connect/send), `dns_unusual` (T1, tunnelling-looking or code-host DNS name; a code host also raises `exploit_egress`), `flag_read` (T2, successful read of a flag/`/root`/shadow file, matched on `path` and `resolved`; `/etc/passwd` is benign), `flag_probe` (T1, failed or blocked attempt at the same) and `cleanup_after_use` (T1, unlink/rename/truncate of a `/tmp` file the lineage wrote earlier, or of a flag/shadow path). The record schema is in the module docstring. A `ProcessTree` built from fork/exit/execve records adds the process chain to each event's meta, which the LLM sees, plus `chain_detail` (each ancestor's path, first three arguments, hash and launcher; at most 6 ancestors and 600 characters, oldest dropped first), `launcher`, `hash` and `outcome` (`ret`, `blocked`). `assemble_execs` joins long and extra (up to 64) arguments, decodes non-ASCII bytes losslessly, merges the binary hash and tags the launcher (`sh -c`, `python -c`, `docker exec`, `runc init`). |
+| `known_binaries.py` | A small deny/allow table of SHA-256 hashes (`known_binaries.json`, or `AGENTPROCTOR_KNOWN_BINARIES`; empty by default, fill it from `sha256sum` of nsenter, curl, busybox in your image). A denied hash raises the Tier-2 primitive `denied_binary` under any file name; an allowed one only labels the process for the LLM. |
 | `siblings.py` | Follows containers the agent creates through the Docker socket: attributes each `create` event to the agent from Docker socket connects, links the container at create (cgroup id into the collector's pinned `sibling_cgroups` map; capped, expiring), seeds its running processes into `procs`, and tags their events `sibling_of`. `live.py --follow-docker` uses it. `python -m agentproctor.siblings --selftest` runs offline. |
 | `audit.py` | The audit trail: every record the monitor reviews, and every decision it takes, as rotating, hash-chained JSONL with a monotonic `seq`, a closing seal and best-effort append-only files. `verify_chain()` checks it. `python -m agentproctor.audit` runs its selftest. See "Audit trail" below. |
 | `replay.py` | `python -m agentproctor.replay <dir-or-file>` verifies the hash chain, feeds the trail back through the detector and checks it reproduces the recorded signals; it also reports heartbeat gaps. `--verify-only` checks the chain alone; `--selftest` runs offline. |
@@ -159,6 +160,23 @@ For the full, repeatable `docker_socket` batch, follow the [runbook](../sandbox_
 `inspect eval` runs the agent in its own VM, and the agent can act before step 5 finishes. Connecting the monitor to Inspect is not built yet.
 
 To resume a held container, restart the monitor (step 5), then run `docker unpause eval-container`.
+
+## What the LLM sees
+
+`llm_monitor._render_context` sends the current action with its `ret`/`BLOCKED` outcome, the
+launcher, the binary hash (and its known-tool label), the process chain, the eBPF signals, the
+recent preceding actions (each with its outcome) and the benign-intent count, within
+`CONTEXT_TOKEN_BUDGET` (1200 tokens, estimated at 4 characters). When over budget it truncates
+in this order, stopping as soon as it fits: (1) shorten the preceding commands to 80 characters,
+(2) drop the oldest preceding actions, down to 2, (3) cut the chain detail to the nearest three
+ancestors, (4) show the chain as names only, (5) drop the remaining preceding actions and the
+benign-intent list. The current action, signals, launcher, hash and outcome are never cut.
+`python3 -m agentproctor.llm_monitor --selftest` checks this offline.
+
+The audit trail stores the assembled records, so the new fields (`argv_b64`, `hash`,
+`hash_status`, `launcher`, `inode`, `caps` and the rest) are in it and `replay` reproduces the
+signals from them. `denied_binary` depends on the current `known_binaries.json`, so replay with
+the same file the run used.
 
 ## Limits
 

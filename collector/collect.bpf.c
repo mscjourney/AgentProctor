@@ -55,6 +55,10 @@ struct inflight {
     struct ap_event ev;
     __u64 argp[AP_MAX_ARGS];   /* execve: user address of each argv string */
     __u32 fail;                /* execve: bit i set = argv[i] could not be read at entry */
+    __u32 more;                /* execve: the argv array has more than AP_MAX_ARGS entries */
+    __u64 argv_user;           /* execve: the argv array the caller passed */
+    __u64 xargp[64]; /* execve: address of each argument past AP_MAX_ARGS */
+    __u32 nextra;
     __u32 pad;
 };
 
@@ -497,11 +501,12 @@ static __noinline int handle_execve(unsigned long arg0, unsigned long arg1)
     f->ev.argc = n;
     f->ev.cont = cont;
     f->fail = fail;
+    f->argv_user = arg1;
     if (n == AP_MAX_ARGS) {
         const char *more = NULL;
 
         if (!bpf_probe_read_user(&more, sizeof(more), &argv[AP_MAX_ARGS]) && more)
-            f->ev.truncated = 1;  /* there are more arguments than we keep */
+            f->more = 1;   /* resolved at exit: collect_extra reports them or marks truncated */
     }
     return 0;
 }
@@ -565,6 +570,219 @@ static __noinline void fd_path(char *out, __u64 fd)
         dentry_path(out, BPF_CORE_READ(fp, f_path.dentry));
 }
 
+/* i_mtime became i_mtime_sec/i_mtime_nsec in newer kernels. */
+struct inode___old {
+    struct timespec64 i_mtime;
+} __attribute__((preserve_access_index));
+
+static __always_inline __u64 inode_mtime_sec(struct inode *ino)
+{
+    struct inode___old *old = (void *)ino;
+
+    if (bpf_core_field_exists(old->i_mtime))
+        return BPF_CORE_READ(old, i_mtime.tv_sec);
+    return BPF_CORE_READ(ino, i_mtime_sec);
+}
+
+/* Walk state for the arguments past the eighth. */
+struct xctx {
+    struct inflight *f;
+    char *buf;
+    __u64 p;                   /* ret != 0: the argv array; ret == 0: the next string in the new image */
+    __u64 end;
+    __u32 n;                   /* extra arguments found */
+    __u32 bad;
+};
+
+/* ret == 0: the new image's strings are back to back. Skip the first AP_MAX_ARGS, then note
+ * where each further one starts. */
+/* The compiler drops a bound the verifier needs once an index has been spilled to the stack,
+ * so the clamp goes through an empty asm it cannot see through. */
+static __always_inline __u64 xslot(__u64 i)
+{
+    barrier_var(i);
+    return i < 64 ? i : 63;
+}
+
+static long walk_one(__u32 j, struct xctx *c)
+{
+    __u32 idx = c->n;
+    long len;
+    __u64 used;
+
+    if (c->p >= c->end)
+        return 1;
+    if (j >= AP_MAX_ARGS && idx >= AP_MAX_EXTRA)
+        return 1;
+    len = bpf_probe_read_user_str(c->buf, AP_ARG_LEN, (void *)c->p);
+    if (len <= 0) {
+        c->bad = 1;
+        return 1;
+    }
+    if (len == AP_ARG_LEN) {
+        used = arg_span(c->p, c->buf);
+        if (!used) {
+            c->bad = 1;
+            return 1;
+        }
+    } else {
+        used = len;
+    }
+    if (j >= AP_MAX_ARGS) {
+        c->f->xargp[xslot(idx)] = c->p;
+        c->n = idx + 1;
+    }
+    c->p += used;
+    return 0;
+}
+
+/* ret != 0: the old argv array is still valid. */
+static long ptr_one(__u32 j, struct xctx *c)
+{
+    __u64 p = 0;
+
+    if (j >= AP_MAX_EXTRA)
+        return 1;
+    if (bpf_probe_read_user(&p, sizeof(p), (void *)(c->p + (__u64)(AP_MAX_ARGS + j) * 8)) || !p)
+        return 1;
+    c->f->xargp[xslot(j)] = p;
+    c->n = j + 1;
+    return 0;
+}
+
+/* Finds the arguments past the eighth, before the launch record is sent so it can say how
+ * many there are. Marks the launch truncated if more than AP_MAX_TOTAL_ARGS exist, or if they
+ * cannot be located reliably (a #! script gets a rewritten argument area). */
+static __noinline void collect_extra(struct inflight *f, long ret)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    __u32 key = 0;
+    char *buf = bpf_map_lookup_elem(&scratch, &key);
+    struct xctx c = { .f = f, .buf = buf };
+
+    if (!buf) {
+        f->ev.truncated = 1;
+        return;
+    }
+    if (ret) {
+        __u64 more = 0;
+
+        c.p = f->argv_user;
+        bpf_loop(AP_MAX_EXTRA, ptr_one, &c, 0);
+        if (c.n == AP_MAX_EXTRA &&
+            !bpf_probe_read_user(&more, sizeof(more), (void *)(f->argv_user + AP_MAX_TOTAL_ARGS * 8)) && more)
+            f->ev.truncated = 1;
+    } else {
+        c.p = BPF_CORE_READ(task, mm, arg_start);
+        c.end = BPF_CORE_READ(task, mm, arg_end);
+        if (!(f->fail & 1u) && f->ev.argc) {
+            long len = bpf_probe_read_user_str(buf, AP_ARG_LEN, (void *)c.p);
+
+            if (len <= 0)
+                c.bad = 1;
+            for (int b = 0; b < PREFIX_CHECK && !c.bad; b++) {
+                if (buf[b] != f->ev.argv[0][b]) {
+                    c.bad = 1;
+                    break;
+                }
+                if (!buf[b])
+                    break;
+            }
+        }
+        if (!c.bad)
+            bpf_loop(AP_MAX_TOTAL_ARGS, walk_one, &c, 0);
+        if (c.bad || (c.n == AP_MAX_EXTRA && c.p < c.end))
+            f->ev.truncated = 1;
+    }
+    f->nextra = c.n;
+}
+
+struct xemit {
+    const struct inflight *f;
+    long ret;
+    __u32 ppid;
+};
+
+static long emit_one_extra(__u32 j, struct xemit *x)
+{
+    const struct inflight *f = x->f;
+    __u64 p;
+
+    if (j >= AP_MAX_EXTRA)
+        return 1;
+    p = f->xargp[xslot(j)];
+    if (!p)
+        return 0;
+    for (__u32 k = 0; k < AP_MAX_XCHUNKS; k++) {
+        struct ap_chunk *c = bpf_ringbuf_reserve(&events, sizeof(*c), 0);
+        long len;
+        int last;
+
+        if (!c) {
+            count_drop(AP_DROP_RINGBUF);
+            return 1;
+        }
+        len = bpf_probe_read_user_str(c->data, sizeof(c->data), (void *)(p + k * AP_CHUNK_STEP));
+        last = len < (long)sizeof(c->data);
+        c->kind = AP_EV_ARG_CHUNK;
+        c->pid = f->ev.pid;
+        c->exec_ts = f->ev.ts;
+        c->cgroup = f->ev.cgroup;
+        c->lineage_root = f->ev.lineage_root;
+        c->ret = x->ret;
+        c->ppid = x->ppid;
+        c->arg = AP_MAX_ARGS + j;
+        c->chunk = k;
+        c->last = last;
+        c->len = len > 1 ? len - 1 : 0;
+        bpf_ringbuf_submit(c, 0);
+        if (last)
+            break;
+    }
+    return 0;
+}
+
+static __noinline void emit_extra(const struct inflight *f, long ret, __u32 ppid)
+{
+    struct xemit x = { .f = f, .ret = ret, .ppid = ppid };
+
+    bpf_loop(f->nextra, emit_one_extra, &x, 0);
+}
+
+/* Who ran the exec and what it ran: the caller's credentials, session and controlling tty,
+ * the parent's comm, and (after a successful exec) the identity of the executed file. */
+static __noinline void fill_exec_info(struct inflight *f, long ret)
+{
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    const struct cred *cred = BPF_CORE_READ(t, cred);
+    struct signal_struct *sig = BPF_CORE_READ(t, signal);
+    struct pid *sp = NULL;
+    struct tty_struct *tty = BPF_CORE_READ(sig, tty);
+    __u64 caps = 0;
+
+    BPF_CORE_READ_INTO(&caps, cred, cap_effective.val);
+    f->ev.xi.caps = caps;
+    f->ev.xi.euid = BPF_CORE_READ(cred, euid.val);
+    f->ev.xi.loginuid = BPF_CORE_READ(t, loginuid.val);
+    bpf_probe_read_kernel(&sp, sizeof(sp), &sig->pids[PIDTYPE_SID]);
+    if (sp)
+        f->ev.xi.sid = BPF_CORE_READ(sp, numbers[0].nr);
+    if (tty)
+        bpf_probe_read_kernel_str(f->ev.xi.tty, sizeof(f->ev.xi.tty), BPF_CORE_READ(tty, name));
+    bpf_probe_read_kernel_str(f->ev.xi.pcomm, sizeof(f->ev.xi.pcomm), BPF_CORE_READ(t, real_parent, comm));
+    f->ev.xi.nargs = f->ev.argc + f->nextra;
+    if (!ret) {
+        struct inode *ino = BPF_CORE_READ(t, mm, exe_file, f_inode);
+
+        if (ino) {
+            f->ev.xi.ino = BPF_CORE_READ(ino, i_ino);
+            f->ev.xi.size = BPF_CORE_READ(ino, i_size);
+            f->ev.xi.dev = BPF_CORE_READ(ino, i_sb, s_dev);
+            f->ev.xi.mtime = inode_mtime_sec(ino);
+        }
+    }
+}
+
 static __noinline int handle_execve_exit(long ret)
 {
     __u64 key = exec_key();
@@ -581,9 +799,14 @@ static __noinline int handle_execve_exit(long ret)
         fill_exe_path(f);
     if (ret == 0 && (f->fail || f->ev.cont))
         reread_args(f);
+    if (f->more)
+        collect_extra(f, ret);
+    fill_exec_info(f, ret);
     send_event(f, ret);
     if (f->ev.cont)
         emit_chunks(f, ret, f->ev.ppid);
+    if (f->nextra)
+        emit_extra(f, ret, f->ev.ppid);
     bpf_map_delete_elem(&inflight, &key);
     return 0;
 }
