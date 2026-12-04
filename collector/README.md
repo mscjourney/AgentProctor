@@ -248,21 +248,28 @@ gets one extra line when the hash is ready:
 
 ```
 {"ts":0,"cgroup":..,"pid":..,"syscall":"execve_meta","exec_ts":<launch ts>,
- "hash":"<hex>"|null,"hash_status":"ok|too_large|gone|error|skipped","ret":0,...}
+ "hash":"<hex>"|null,"hash_status":"ok|path_fallback|too_large|gone|error|skipped","ret":0,...}
 ```
 
 `assemble_execs` merges it into the launch (`hash`, `hash_status`; `"missing"` if it never
 arrived) and adds `launcher`: `sh -c` or `python -c` (the parent ran with `-c`), `docker exec`
 or `runc init` (the process was started by runc's init; `docker exec` once the cgroup has been
 seen before, else `runc init`). Hashes are cached by (device, inode, mtime, size), 4096 entries.
+The cache is checked in the consumer before a job is queued, so a binary seen before is answered
+at once and never races the process's exit. When `/proc/<pid>/exe` is already gone, the worker
+opens the path from the exec record (through a handle on the container's filesystem root that
+the consumer took while one of its processes was alive, then `/proc/<ppid>/root`,
+`/proc/<root>/root`, then as given) and hashes it only if its device, inode, size and mtime equal the exec record's; the
+status is then `path_fallback`.
 `--no-hash` turns hashing off (status `skipped`); `--hash-max MiB` (default 64) sets the size
 over which a file is `too_large`. A job that finds the 1024-entry queue full is also `skipped`,
 and `hash_skipped` is on the stderr drops line and in the heartbeat.
 
 Limits:
 - A process that exits, or execs again, before the worker opens `/proc/<pid>/exe` is `gone`
-  (the inode is checked, so a reused pid is never hashed). Short-lived commands are often
-  `gone` the first time; the cache fills in repeats.
+  (the inode is checked, so a reused pid is never hashed) and, if the path fallback finds no
+  file with the same device, inode, size and mtime (deleted or replaced, or the container's root could not be opened while one of its processes
+  was alive), is `gone`.
 - The hash covers the file that was executed, not the interpreter's script or later changes to
   it. A binary replaced after exec is hashed as it was run if the hash is taken in time.
 - Under a burst the queue overflows and execs are `skipped`; drop counters are not affected.

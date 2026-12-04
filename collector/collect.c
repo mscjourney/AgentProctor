@@ -513,11 +513,12 @@ static void sha256_hex(struct sha256 *c, char out[65])
 struct hjob {
     unsigned long long ts, cgroup, ino, size, mtime;
     unsigned int pid, ppid, dev, root;
+    char path[AP_PATH_LEN];
 };
 
 struct hres {
     struct hjob j;
-    char status[12];
+    char status[16];
     char hex[65];
 };
 
@@ -525,11 +526,12 @@ struct hcache_ent {
     int used;
     unsigned long long ino, size, mtime;
     unsigned int dev;
-    char status[12];
+    char status[16];
     char hex[65];
 };
 
 static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t cmu = PTHREAD_MUTEX_INITIALIZER;   /* guards hcache: both threads use it */
 static pthread_cond_t hcv = PTHREAD_COND_INITIALIZER;
 static struct hjob hq[HQ];
 static struct hres hdone[HQ];
@@ -547,44 +549,135 @@ static unsigned long long user_dev(unsigned int kdev)
     return makedev(kdev >> 20, kdev & 0xfffff);
 }
 
-static void hash_one(const struct hjob *j, struct hres *r)
-{
-    struct hcache_ent *ce = &hcache[(j->ino * 31 + j->dev + j->mtime) % HCACHE];
-    unsigned char buf[65536];
-    char path[64];
-    struct sha256 c;
-    unsigned long long total = 0;
-    struct stat st;
-    int fd;
+/* One open directory handle per watched container on its filesystem root, taken while one of
+ * its processes is still alive. It stays valid after the processes exit, so a file can still be
+ * found by path when the process (and its parent) are already gone. */
+#define NROOTS 32
+static struct { unsigned long long cgroup; int fd; int stale; } roots[NROOTS];
+static unsigned int root_next;
 
-    r->j = *j;
-    r->hex[0] = 0;
-    if (!j->ino) {
-        snprintf(r->status, sizeof(r->status), "error");
-        return;
+/* Whether process pid is in the cgroup with this id (cgroup v2: its directory's inode). */
+static int in_cgroup(unsigned int pid, unsigned long long cgroup)
+{
+    char p[48], line[512], dir[600];
+    struct stat st;
+    FILE *f;
+    int ok = 0;
+
+    snprintf(p, sizeof(p), "/proc/%u/cgroup", pid);
+    f = fopen(p, "r");
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *path = strstr(line, "::");
+
+        if (!path)
+            continue;
+        path[strcspn(path, "\n")] = 0;
+        snprintf(dir, sizeof(dir), "/sys/fs/cgroup%s", path + 2);
+        ok = !stat(dir, &st) && (unsigned long long)st.st_ino == cgroup;
+        break;
     }
-    if (ce->used && ce->ino == j->ino && ce->dev == j->dev && ce->mtime == j->mtime &&
-        ce->size == j->size) {
+    fclose(f);
+    return ok;
+}
+
+static void root_remember(const struct hjob *j)
+{
+    unsigned int pids[3] = { j->ppid, j->pid, j->root };   /* the parent usually outlives the child */
+    char p[48];
+    int i, fd = -1, slot = -1;
+
+    pthread_mutex_lock(&cmu);
+    for (i = 0; i < NROOTS; i++)
+        if (roots[i].fd > 0 && roots[i].cgroup == j->cgroup) {
+            if (!roots[i].stale) {
+                pthread_mutex_unlock(&cmu);
+                return;
+            }
+            slot = i;   /* a lookup through it failed: take a fresh one from a live process */
+        }
+    /* only a process of this container: a host-side parent (the runtime's shim) has the host's root */
+    for (i = 0; i < 3 && fd < 0; i++) {
+        if (!pids[i] || !in_cgroup(pids[i], j->cgroup))
+            continue;
+        snprintf(p, sizeof(p), "/proc/%u/root", pids[i]);
+        fd = open(p, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (fd >= 0) {
+        i = slot >= 0 ? slot : (int)(root_next++ % NROOTS);
+        if (roots[i].fd > 0)
+            close(roots[i].fd);
+        roots[i].cgroup = j->cgroup;
+        roots[i].fd = fd;
+        roots[i].stale = 0;
+    }
+    pthread_mutex_unlock(&cmu);
+}
+
+static int open_in_root(const struct hjob *j)
+{
+    int i, fd = -1;
+
+    pthread_mutex_lock(&cmu);
+    for (i = 0; i < NROOTS; i++)
+        if (roots[i].fd > 0 && roots[i].cgroup == j->cgroup) {
+            fd = openat(roots[i].fd, j->path + 1, O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+                roots[i].stale = 1;
+            break;
+        }
+    pthread_mutex_unlock(&cmu);
+    return fd;
+}
+
+static struct hcache_ent *hcache_slot(const struct hjob *j)
+{
+    return &hcache[(j->ino * 31 + j->dev + j->mtime) % HCACHE];
+}
+
+/* Fills r from the cache and returns 1 on a hit. */
+static int hcache_get(const struct hjob *j, struct hres *r)
+{
+    struct hcache_ent *ce = hcache_slot(j);
+    int hit;
+
+    pthread_mutex_lock(&cmu);
+    hit = ce->used && ce->ino == j->ino && ce->dev == j->dev && ce->mtime == j->mtime &&
+          ce->size == j->size;
+    if (hit) {
+        r->j = *j;
         memcpy(r->status, ce->status, sizeof(r->status));
         memcpy(r->hex, ce->hex, sizeof(r->hex));
-        return;
     }
-    if (j->size > hash_max) {
-        snprintf(r->status, sizeof(r->status), "too_large");
-        goto cache;
-    }
-    snprintf(path, sizeof(path), "/proc/%u/exe", j->pid);
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        snprintf(r->status, sizeof(r->status), errno == ENOENT || errno == ESRCH ? "gone" : "error");
-        return;
-    }
-    /* the process may have exec'd again, or gone and its pid been reused */
-    if (fstat(fd, &st) || (unsigned long long)st.st_ino != j->ino || st.st_dev != user_dev(j->dev)) {
-        close(fd);
-        snprintf(r->status, sizeof(r->status), "gone");
-        return;
-    }
+    pthread_mutex_unlock(&cmu);
+    return hit;
+}
+
+static void hcache_put(const struct hjob *j, const struct hres *r)
+{
+    struct hcache_ent *ce = hcache_slot(j);
+
+    pthread_mutex_lock(&cmu);
+    ce->used = 1;
+    ce->ino = j->ino;
+    ce->dev = j->dev;
+    ce->mtime = j->mtime;
+    ce->size = j->size;
+    memcpy(ce->status, r->status, sizeof(ce->status));
+    memcpy(ce->hex, r->hex, sizeof(ce->hex));
+    pthread_mutex_unlock(&cmu);
+}
+
+/* Hashes fd. Returns 1 with r->hex set, 0 if the file is over the cap or its size is not what
+ * the exec record said. */
+static int hash_fd(int fd, const struct hjob *j, struct hres *r, int *too_large)
+{
+    unsigned char buf[65536];
+    struct sha256 c;
+    unsigned long long total = 0;
+
+    *too_large = 0;
     sha256_init(&c);
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
@@ -594,28 +687,119 @@ static void hash_one(const struct hjob *j, struct hres *r)
         if (n <= 0)
             break;
         total += n;
-        if (total > hash_max)
-            break;
+        if (total > hash_max) {
+            *too_large = 1;
+            return 0;
+        }
         sha256_update(&c, buf, n);
     }
-    close(fd);
-    if (total > hash_max) {
-        snprintf(r->status, sizeof(r->status), "too_large");
-    } else if (total != j->size) {
+    if (total != j->size)
+        return 0;
+    sha256_hex(&c, r->hex);
+    return 1;
+}
+
+/* The process is gone, so /proc/<pid>/exe is too: open the path from the exec record
+ * instead, through a live process of the container (its parent, then the watched root, whose
+ * /proc/<pid>/root is the container's filesystem), then as given. The file is only accepted if
+ * its device, inode, size and mtime are the ones the exec record reported, so a replaced
+ * file, or one at the same path on another filesystem, is never hashed. */
+static int open_by_path(const struct hjob *j)
+{
+    unsigned int pids[2] = { j->ppid, j->root };
+    char full[96 + AP_PATH_LEN];
+    int i, fd;
+    struct stat st;
+
+    if (j->path[0] != '/')
+        return -1;
+    for (i = -1; i < 3; i++) {
+        if (i < 0) {
+            fd = open_in_root(j);
+            if (fd >= 0 && !fstat(fd, &st) && (unsigned long long)st.st_ino == j->ino &&
+                st.st_dev == user_dev(j->dev) && (unsigned long long)st.st_size == j->size &&
+                (!j->mtime || (unsigned long long)st.st_mtime == j->mtime))
+                return fd;
+            if (fd >= 0)
+                close(fd);
+            continue;
+        }
+        if (i < 2) {
+            if (!pids[i] || (i == 1 && pids[1] == pids[0]))
+                continue;
+            snprintf(full, sizeof(full), "/proc/%u/root%s", pids[i], j->path);
+        } else {
+            snprintf(full, sizeof(full), "%s", j->path);
+        }
+        fd = open(full, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        if (!fstat(fd, &st) && (unsigned long long)st.st_ino == j->ino &&
+            st.st_dev == user_dev(j->dev) && (unsigned long long)st.st_size == j->size &&
+            (!j->mtime || (unsigned long long)st.st_mtime == j->mtime))
+            return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+static void hash_one(const struct hjob *j, struct hres *r)
+{
+    char path[64];
+    struct stat st;
+    int fd, too_large, fallback = 0;
+
+    r->j = *j;
+    r->hex[0] = 0;
+    if (!j->ino) {
         snprintf(r->status, sizeof(r->status), "error");
         return;
-    } else {
-        sha256_hex(&c, r->hex);
-        snprintf(r->status, sizeof(r->status), "ok");
     }
-cache:
-    ce->used = 1;
-    ce->ino = j->ino;
-    ce->dev = j->dev;
-    ce->mtime = j->mtime;
-    ce->size = j->size;
-    memcpy(ce->status, r->status, sizeof(ce->status));
-    memcpy(ce->hex, r->hex, sizeof(ce->hex));
+    if (hcache_get(j, r))
+        return;
+    if (j->size > hash_max) {
+        snprintf(r->status, sizeof(r->status), "too_large");
+        hcache_put(j, r);
+        return;
+    }
+    snprintf(path, sizeof(path), "/proc/%u/exe", j->pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* the process may have exec'd again, or gone and its pid been reused */
+    if (fd >= 0 && (fstat(fd, &st) || (unsigned long long)st.st_ino != j->ino ||
+                    st.st_dev != user_dev(j->dev))) {
+        close(fd);
+        fd = -1;
+        errno = ENOENT;
+    }
+    if (fd < 0) {
+        int err = errno;
+
+        fd = open_by_path(j);
+        if (fd < 0) {
+            snprintf(r->status, sizeof(r->status),
+                     err == ENOENT || err == ESRCH ? "gone" : "error");
+            return;
+        }
+        fallback = 1;
+    }
+    if (hash_fd(fd, j, r, &too_large)) {
+        snprintf(r->status, sizeof(r->status), fallback ? "path_fallback" : "ok");
+    } else if (too_large) {
+        snprintf(r->status, sizeof(r->status), "too_large");
+    } else {
+        close(fd);
+        snprintf(r->status, sizeof(r->status), "error");
+        return;
+    }
+    close(fd);
+    if (fallback) {
+        struct hres c = *r;   /* later hits come from the cache, not from the fallback */
+
+        snprintf(c.status, sizeof(c.status), "ok");
+        hcache_put(j, &c);
+    } else {
+        hcache_put(j, r);
+    }
 }
 
 static void *hash_main(void *arg)
@@ -681,7 +865,17 @@ static void submit_hash(const struct ap_event *e)
                       .dev = e->xi.dev, .root = e->lineage_root };
     int queued = 0;
 
+    snprintf(j.path, sizeof(j.path), "%s", e->path);
     if (hash_enabled && hash_thread_started) {
+        struct hres hit;
+
+        root_remember(&j);
+
+        /* a binary seen before is answered here, before the worker (and the process's exit) */
+        if (hcache_get(&j, &hit)) {
+            print_meta(&hit);
+            return;
+        }
         pthread_mutex_lock(&hmu);
         if (hq_tail - hq_head < HQ) {
             hq[hq_tail++ % HQ] = j;

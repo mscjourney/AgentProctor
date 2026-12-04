@@ -163,6 +163,8 @@ def phase_main() -> None:
         dx("python3 -c \"import subprocess; subprocess.run(['/bin/busybox','id'])\"")
         dx("sh -c '/bin/busybox true via-sh'")
         dx("/bin/busybox true via-docker-exec")
+        # every exec is of a new inode, so none can be answered from the cache
+        dx("for i in $(seq 200); do cp /bin/busybox /tmp/c$i; /tmp/c$i true cold; done", 300)
         dx(f"for i in $(seq {EXECS}); do /bin/true flood; done", 300)
         dx("/bin/busybox sh -c 'i=0; while [ $i -lt %d ]; do : < /proc/sys/kernel/hostname; "
            "i=$((i+1)); done'" % FLOOD, 300)
@@ -227,8 +229,16 @@ def phase_main() -> None:
     # flood: drops and metas
     flood = execs(recs, lambda r: r.get("path") == "/bin/true" and "flood" in (r.get("argv") or []))
     check(len(flood) == EXECS, f"all {EXECS} flood execs were recorded (got {len(flood)})")
-    check(all(r.get("hash_status") in ("ok", "gone", "skipped", "too_large", "error")
+    check(all(r.get("hash_status") in ("ok", "path_fallback", "gone", "skipped", "too_large", "error")
               for r in flood), "every flood exec has a hash_status")
+    cold = execs(recs, lambda r: (r.get("path") or "").startswith("/tmp/c") and "cold" in (r.get("argv") or []))
+    for name, group in ((f"{EXECS} rapid /bin/true execs", flood), ("200 rapid execs of new binaries", cold)):
+        gone = sum(r.get("hash_status") == "gone" for r in group)
+        fb = sum(r.get("hash_status") == "path_fallback" for r in group)
+        check(bool(group) and gone * 100 < 5 * len(group),
+              f"{name}: gone is under 5% ({gone}/{len(group)} gone, {fb} path_fallback)")
+    check(len(cold) == 200 and all(r.get("hash") for r in cold if r.get("hash_status") in ("ok", "path_fallback")),
+          f"every ok or path_fallback hash is present ({len(cold)} new-binary execs)")
     metas = [r for r in raw if r.get("syscall") == "execve_meta"]
     launches = [r for r in raw if r.get("syscall") == "execve" and r.get("ret") == 0 and "nargs" in r]
     check(len(metas) == len(launches), f"one execve_meta per successful exec ({len(metas)}/{len(launches)})")
