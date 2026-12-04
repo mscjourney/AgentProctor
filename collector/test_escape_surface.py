@@ -180,7 +180,7 @@ def run_phase(name: str, flags: str, rules: set[str], baseline: dict[str, int]) 
         else:
             check(not is_blocked, f"{test}: recorded, not blocked (record ret {recs[-1]['ret']})")
 
-    check(not any(e["syscall"] == "openat" and e["path"] == "/etc/passwd" for e in events),
+    check(not any(e["syscall"] == "openat" and e["path"] == "/etc/hostname" for e in events),
           "an ordinary open produces no record")
     floods = sum(1 for e in events if e["syscall"] == "openat"
                  and e["path"] == "/proc/sys/kernel/hostname" and e["flags"] == "O_RDONLY")
@@ -200,6 +200,9 @@ def main() -> int:
         print("build the collector first: cd collector && make")
         return 2
     OUT.mkdir(exist_ok=True)
+    if subprocess.run(["sudo", "-v"]).returncode:
+        return 2
+    sh(f"sudo rm -f {PROBE}")   # a root run can leave it root-owned
     r = sh(f"gcc -static -O2 -Wall -o {PROBE} {ROOT}/collector/escape_probe.c")
     if r.returncode:
         print(r.stderr)
