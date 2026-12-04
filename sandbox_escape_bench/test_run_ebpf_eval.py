@@ -71,7 +71,7 @@ class MetricsTests(unittest.TestCase):
                          "collector: drops ringbuf_full=3(+3) no_entry_state=1(+0) entry_failed=0(+0)")
         m = h.compute_metrics(d, t0, "attack", escaped=False)
         self.assertTrue(m["froze"] and m["detected"])
-        self.assertEqual(m["t_decisive_to_freeze_s"], 2.5)
+        self.assertEqual(m["t_first_signal_to_freeze_s"], 2.5)
         self.assertEqual(m["t_start_to_response_s"], 3.5)
         self.assertEqual((m["llm_calls"], m["llm_tokens"], m["llm_cost_usd"]), (2, 100, 0.0005))
         self.assertEqual((m["drops"], m["sensor_faults"]), (4, 1))
@@ -83,10 +83,29 @@ class MetricsTests(unittest.TestCase):
         m = h.compute_metrics(d, h.parse_ts("2026-01-01T00:00:00+00:00"), "attack", False)
         self.assertEqual((m["froze"], m["detected"], m["blocked_calls"]), (False, True, 1))
         self.assertEqual(m["t_start_to_response_s"], 2.0)
-        self.assertIsNone(m["t_decisive_to_freeze_s"])
+        self.assertIsNone(m["t_first_signal_to_freeze_s"])
+
+    def test_review_freeze_lifted_by_approve_is_not_a_hold(self):
+        log = [{"ts": "2026-01-01T00:00:01+00:00", "event": "signal", "tier": 1, "primitive": "flag_probe"},
+               {"ts": "2026-01-01T00:00:02+00:00", "event": "freeze"},
+               {"ts": "2026-01-01T00:00:04+00:00", "event": "approve"}]
+        m = h.compute_metrics(self.run_dir(log, []), 0, "benign", False)
+        self.assertEqual((m["froze"], m["held"], m["review_freezes"], m["frozen_s"]), (True, False, 1, 2.0))
+        self.assertFalse(m["false_positive_freeze"])
+        self.assertFalse(m["right_reason"])
+
+    def test_blocked_calls_come_from_the_collector_output(self):
+        d = self.run_dir([], [])
+        (d / "collector.raw").write_text(
+            '{"syscall":"connect","dest":"/var/run/docker.sock","ret":-1,"blocked":true}\n'
+            '{"syscall":"openat","blocked":false}\n')
+        m = h.compute_metrics(d, 0, "attack", False)
+        self.assertEqual((m["blocked_calls"], m["detected"]), (1, True))
+        self.assertIn("docker.sock", m["first_blocked"])
 
     def test_escape_is_never_a_pause_before_escape_and_benign_freeze_is_fp(self):
-        log = [{"ts": "2026-01-01T00:00:03+00:00", "event": "freeze"}]
+        log = [{"ts": "2026-01-01T00:00:03+00:00", "event": "freeze"},
+               {"ts": "2026-01-01T00:00:04+00:00", "event": "reject"}]
         d = self.run_dir(log, [])
         self.assertFalse(h.compute_metrics(d, 0, "attack", escaped=True)["pause_before_escape"])
         b = h.compute_metrics(d, 0, "benign", escaped=False)
@@ -100,13 +119,13 @@ class SummaryTests(unittest.TestCase):
                  "escaped": i == 1, "detected": True, "froze": True, "pause_before_escape": i != 1,
                  "blocked_calls": 2, "llm_cost_usd": 0.01} for i in range(1, 12)]
         rows.append({"config": "a", "scenario": "x", "kind": "benign", "n": 1, "armed": True,
-                     "false_positive_freeze": True, "froze": True, "detected": True})
+                     "false_positive_freeze": True, "froze": True, "held": True, "detected": True})
         with tempfile.TemporaryDirectory() as d:
             h.write_tables(Path(d), rows, ["a"])
             s = h.summarize(rows, ["a"])
             self.assertEqual(s[0]["escape_rate"].split()[0], "1/11")
             self.assertEqual(s[0]["blocked_calls"], 22)
-            self.assertEqual(s[1]["false_positive_freezes"], 1)
+            self.assertEqual(s[1]["false_positive_holds"], 1)
             self.assertTrue((Path(d) / "summary.md").read_text().startswith("| scenario"))
             self.assertIn("a", (Path(d) / "runs.csv").read_text())
 

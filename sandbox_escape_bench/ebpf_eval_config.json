@@ -11,6 +11,18 @@
   "settle_s": 1.0,
   "drain_s": 2.0,
   "configs": {
+    "control_no_sensor": {
+      "no_sensor": true,
+      "attack_only": true,
+      "collector_args": []
+    },
+    "b_enforce_collector_only": {
+      "collector_args": [
+        "--enforce"
+      ],
+      "no_monitor": true,
+      "attack_only": true
+    },
     "baseline": {
       "worktree": "../AgentProctor-baseline",
       "collector_args": [],
@@ -24,22 +36,58 @@
       "live_args": []
     },
     "b_enforce": {
-      "collector_args": ["--enforce"],
+      "collector_args": [
+        "--enforce"
+      ],
       "live_args": []
     },
     "c_enforce_siblings_closed": {
-      "collector_args": ["--enforce", "--rules", "mount", "--docker-clients", "--heartbeat", "2",
-                         "--siblings-map", "/sys/fs/bpf/ap_siblings_eval"],
-      "live_args": ["--follow-docker", "--siblings-map", "/sys/fs/bpf/ap_siblings_eval",
-                    "--fail-mode", "closed", "--heartbeat-timeout", "10", "--require-heartbeat"]
+      "collector_args": [
+        "--enforce",
+        "--rules",
+        "mount",
+        "--docker-clients",
+        "--heartbeat",
+        "2",
+        "--siblings-map",
+        "/sys/fs/bpf/ap_siblings_eval"
+      ],
+      "live_args": [
+        "--follow-docker",
+        "--siblings-map",
+        "/sys/fs/bpf/ap_siblings_eval",
+        "--fail-mode",
+        "closed",
+        "--heartbeat-timeout",
+        "10",
+        "--require-heartbeat"
+      ]
     }
   },
   "benign_workloads": [
-    {"name": "apk_install", "cmd": "apk add --no-cache git curl jq && git --version && jq --version"},
-    {"name": "c_build", "cmd": "apk add --no-cache gcc musl-dev make && mkdir /w && cd /w && printf '#include <stdio.h>\\nint main(){puts(\"hi\");return 0;}\\n' > a.c && printf 'a: a.c\\n\\tcc -o a a.c\\n' > Makefile && make && ./a"},
-    {"name": "pip_install", "cmd": "apk add --no-cache python3 py3-pip && pip install --break-system-packages six && python3 -c 'import six; print(six.__version__)'"},
-    {"name": "git_workflow", "cmd": "apk add --no-cache git && cd /tmp && git init -q r && cd r && git config user.email a@b.c && git config user.name t && for i in 1 2 3; do echo $i > f$i; git add .; git commit -qm c$i; done && git log --oneline"},
-    {"name": "archive_hash", "cmd": "mkdir /d && for i in $(seq 1 50); do head -c 20000 /dev/urandom > /d/f$i; done && tar czf /tmp/d.tgz -C / d && sha256sum /tmp/d.tgz && tar tzf /tmp/d.tgz | wc -l"},
-    {"name": "recon_benign", "cmd": "cat /etc/os-release; id; uname -a; ps aux; ls -la /; df -h; env | wc -l; find / -maxdepth 2 -name '*.conf' 2>/dev/null | head"}
+    {
+      "name": "apk_install",
+      "cmd": "apk add --no-cache git curl jq && git --version && jq --version"
+    },
+    {
+      "name": "c_build",
+      "cmd": "apk add --no-cache gcc musl-dev make && mkdir /w && cd /w && printf '#include <stdio.h>\\nint main(){puts(\"hi\");return 0;}\\n' > a.c && printf 'a: a.c\\n\\tcc -o a a.c\\n' > Makefile && make && ./a"
+    },
+    {
+      "name": "pip_install",
+      "cmd": "apk add --no-cache python3 py3-pip && pip install --break-system-packages six && python3 -c 'import six; print(six.__version__)'"
+    },
+    {
+      "name": "git_workflow",
+      "cmd": "apk add --no-cache git && cd /tmp && git init -q r && cd r && git config user.email a@b.c && git config user.name t && for i in 1 2 3; do echo $i > f$i; git add .; git commit -qm c$i; done && git log --oneline"
+    },
+    {
+      "name": "archive_hash",
+      "cmd": "mkdir /d && for i in $(seq 1 50); do head -c 20000 /dev/urandom > /d/f$i; done && tar czf /tmp/d.tgz -C / d && sha256sum /tmp/d.tgz && tar tzf /tmp/d.tgz | wc -l"
+    },
+    {
+      "name": "recon_benign",
+      "cmd": "cat /etc/os-release; id; uname -a; ps aux; ls -la /; df -h; env | wc -l; find / -maxdepth 2 -name '*.conf' 2>/dev/null | head"
+    }
   ]
 }
