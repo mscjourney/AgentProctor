@@ -544,6 +544,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-schedule", action="store_true")
     ap.add_argument("--summarize-only", action="store_true")
     args = ap.parse_args(argv)
+    args.out = args.out.resolve()   # the baseline monitor runs with the worktree as cwd
     cfg = load_config(args.config)
     configs = list(cfg["configs"])
     if args.summarize_only:
