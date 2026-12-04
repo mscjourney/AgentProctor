@@ -200,6 +200,9 @@ def main() -> int:
         print("build the collector first: cd collector && make")
         return 2
     OUT.mkdir(exist_ok=True)
+    if subprocess.run(["sudo", "-v"]).returncode:
+        return 2
+    sh(f"sudo rm -f {PROBE}")   # a root run can leave it root-owned
     r = sh(f"gcc -static -O2 -Wall -o {PROBE} {ROOT}/collector/escape_probe.c")
     if r.returncode:
         print(r.stderr)

@@ -32,6 +32,7 @@
  *
  * Needs root (or CAP_BPF and CAP_PERFMON). Ctrl-C or SIGTERM stops it cleanly.
  */
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -657,16 +658,37 @@ static int load_path_table(int map_fd, const char *file)
     return 0;
 }
 
-/* --allow-egress ADDR[/BITS][:PORT[-PORT]]; an IPv6 address with a port is written
- * [ADDR[/BITS]]:PORT. Several rules for one network merge, up to 4 port ranges. */
+/* One PORT or PORT-PORT; the whole string must be consumed. */
+static int parse_port_range(const char *s, unsigned int *lo, unsigned int *hi)
+{
+    char *end;
+    unsigned long a, b;
+
+    if (!isdigit((unsigned char)*s))
+        return -1;
+    a = b = strtoul(s, &end, 10);
+    if (*end == '-') {
+        if (!isdigit((unsigned char)end[1]))
+            return -1;
+        b = strtoul(end + 1, &end, 10);
+    }
+    if (*end || !a || b < a || b > 65535)
+        return -1;
+    *lo = a;
+    *hi = b;
+    return 0;
+}
+
+/* --allow-egress ADDR[/BITS][:PORT[-PORT][,PORT[-PORT]]...]; an IPv6 address with ports is
+ * written [ADDR[/BITS]]:PORTS. Several rules for one network merge, up to 4 port ranges. */
 static int add_egress(int map_fd, unsigned long long cgroup, const char *spec)
 {
     char buf[128], *addr, *rest = NULL, *slash;
     struct ap_egress_key k = {};
     struct ap_egress_val v = {}, old;
     unsigned char raw[16] = {};
-    unsigned int bits, lo = 0, hi = 0, i;
-    int v6, have;
+    unsigned int bits, lo[4], hi[4], n = 0, i, j;
+    int v6, have, any = 1;
 
     snprintf(buf, sizeof(buf), "%s", spec);
     if (buf[0] == '[') {
@@ -696,10 +718,15 @@ static int add_egress(int map_fd, unsigned long long cgroup, const char *spec)
     if (bits > (v6 ? 128u : 32u))
         return -1;
     if (rest && *rest) {
-        lo = hi = (unsigned int)atoi(rest);
-        if (strchr(rest, '-'))
-            hi = (unsigned int)atoi(strchr(rest, '-') + 1);
-        if (!lo || hi < lo || hi > 65535)
+        char *save = NULL, *tok;
+
+        any = 0;
+        for (tok = strtok_r(rest, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            if (n == 4 || parse_port_range(tok, &lo[n], &hi[n]))
+                return -1;
+            n++;
+        }
+        if (!n)
             return -1;
     }
     k.prefixlen = 72 + bits;
@@ -709,17 +736,19 @@ static int add_egress(int map_fd, unsigned long long cgroup, const char *spec)
     have = !bpf_map_lookup_elem(map_fd, &k, &old);
     if (have)
         v = old;
-    if (!lo) {   /* any port */
+    if (any) {
         memset(&v, 0, sizeof(v));
     } else {
         if (have && !v.lo[0] && !v.hi[0])
             return 0;   /* the network already allows every port */
         for (i = 0; i < 4 && v.hi[i]; i++)
             ;
-        if (i == 4)
+        if (i + n > 4)
             return -1;
-        v.lo[i] = lo;
-        v.hi[i] = hi;
+        for (j = 0; j < n; j++) {
+            v.lo[i + j] = lo[j];
+            v.hi[i + j] = hi[j];
+        }
     }
     return bpf_map_update_elem(map_fd, &k, &v, BPF_ANY);
 }

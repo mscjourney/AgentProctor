@@ -186,8 +186,9 @@ send carries `"dns":"<name>"` and `"qtype":"A"`, parsed from the payload when it
 buffer; `path` is null for these records. `--rules net-egress` (with `--enforce`) denies
 `socket_connect` and UDP `socket_sendmsg` with `-EPERM` and `"blocked":true` unless the
 destination is in the allowlist for the target cgroup. Loopback is always allowed. The list is
-filled with `--allow-egress ADDR[/BITS][:PORT[-PORT]]` (repeatable; IPv6 as `[addr/bits]:port`;
-no port means any port; up to 4 port ranges per network). With the rule on and an empty list,
+filled with `--allow-egress ADDR[/BITS][:PORT[-PORT][,PORT...]]` (repeatable; IPv6 as `[addr/bits]:ports`;
+no port means any port; up to 4 port ranges per network, from one flag or several; a malformed
+port list is rejected at start). With the rule on and an empty list,
 everything but loopback is denied. The map is keyed by cgroup id, so the host is never affected.
 
 **Files.** `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`, `truncate`, `openat` and

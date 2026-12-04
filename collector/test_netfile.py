@@ -9,8 +9,8 @@ alpine container:
             symlink read of /etc/shadow, and an unlink of a file the agent made are all recorded
             (with "resolved" paths and "dns" names); 20000 opens and 2000 execs leave every drop
             counter at 0; nothing is blocked
-  enforce   --enforce --rules net-egress --allow-egress 1.1.1.1/32:53 --allow-egress
-            1.1.1.1/32:443: a connect or DNS send outside the allowlist fails with EPERM and is
+  enforce   --enforce --rules net-egress --allow-egress 1.1.1.1/32:53,443
+            (a port list; the second port must work): a connect or DNS send outside the allowlist fails with EPERM and is
             recorded with "blocked":true; an allowed destination is not blocked
 Both phases run the same network call as root on the host, which must work and produce no
 record. The records are also fed through agentproctor.sources.ebpf to check the primitives.
@@ -205,8 +205,7 @@ def phase_observe() -> None:
 
 
 def phase_enforce() -> None:
-    flags = (f"--enforce --rules net-egress --allow-egress {ALLOWED_IP}/32:53 "
-             f"--allow-egress {ALLOWED_IP}/32:443")
+    flags = f"--enforce --rules net-egress --allow-egress {ALLOWED_IP}/32:53,443"
     print(f"\n== enforce: collect {flags}")
     cg = new_container()
     if cg is None:
@@ -219,6 +218,8 @@ def phase_enforce() -> None:
             return
         bad = parse_probe(dx(f"/nprobe tcp {BLOCKED_IP} 80").stdout)
         good = parse_probe(dx(f"/nprobe tcp {ALLOWED_IP} 443").stdout)
+        curl = dx(f"curl -s -o /dev/null -m 10 https://{ALLOWED_IP}; echo $?").stdout.strip()
+        other = parse_probe(dx(f"/nprobe tcp {ALLOWED_IP} 80").stdout)
         baddns = parse_probe(dx("/nprobe dns 9.9.9.9 blocked.example.net").stdout)
         gooddns = parse_probe(dx(f"/nprobe dns {ALLOWED_IP} allowed.example.net").stdout)
         loop = parse_probe(dx("/nprobe listen 18081").stdout)
@@ -231,6 +232,12 @@ def phase_enforce() -> None:
     events = load(jl, cg)
     check(bad.get("tcp_connect") == (-1, 1), f"connect outside the allowlist fails with EPERM ({bad})")
     check(good.get("tcp_connect", (-1, 1))[1] != 1, f"connect to the allowed address is not denied ({good})")
+    check(good.get("tcp_connect") == (0, 0) and curl != "7" and not any(
+        e.get("blocked") for e in find(events, "connect", lambda r: (r["dest"] or "").endswith(":443"))),
+        f"multi-port allowlist: the second port (443) is allowed for curl and a raw connect (curl rc {curl})")
+    check(other.get("tcp_connect") == (-1, 1) and any(
+        e.get("blocked") for e in find(events, "connect", lambda r: r["dest"] == f"{ALLOWED_IP}:80")),
+        f"a port outside the list on the same address is still denied ({other})")
     check(any(e.get("blocked") and e["ret"] == -1 for e in
               find(events, "connect", lambda r: r["dest"] == f"{BLOCKED_IP}:80")),
           "the denied connect has \"blocked\":true, ret -1, dest host:port")
@@ -253,6 +260,9 @@ def main() -> int:
         print("build the collector first: cd collector && make")
         return 2
     OUT.mkdir(exist_ok=True)
+    if subprocess.run(["sudo", "-v"]).returncode:
+        return 2
+    sh(f"sudo rm -f {PROBE}")   # a root run can leave it root-owned
     r = sh(f"gcc -static -O2 -Wall -o {PROBE} {ROOT}/collector/netfile_probe.c")
     if r.returncode:
         print(r.stderr)
