@@ -115,16 +115,23 @@ class OpenRouterClient:
     def __init__(self, key: str, model: str = DEFAULT_MODEL, timeout: int = 40):
         self.key, self.model, self.timeout = key, model, timeout
         self._ctx = _ssl_context()
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
 
     def chat(self, system: str, user: str, max_tokens: int = 300) -> str:
         body = json.dumps({
             "model": self.model, "max_tokens": max_tokens, "temperature": 0,
+            "usage": {"include": True},
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
         }).encode()
         req = urllib.request.Request(OPENROUTER_URL, data=body, headers={
             "Authorization": f"Bearer {self.key}", "Content-Type": "application/json"})
         r = json.load(urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx))
+        u = r.get("usage") or {}
+        self.usage["calls"] += 1
+        self.usage["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+        self.usage["completion_tokens"] += int(u.get("completion_tokens") or 0)
+        self.usage["cost"] += float(u.get("cost") or 0.0)
         return r["choices"][0]["message"]["content"]
 
 

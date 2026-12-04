@@ -655,6 +655,7 @@ def main(argv=None):
         logger.emit("audit_started", f"audit files are "
                     f"{'append-only' if audit.append_only else 'NOT append-only'}",
                     dir=str(audit.dir), append_only=audit.append_only)
+    client = None
     detector = Detector(envelope=set())
     # The supervised driver uses the count-and-severity policy, where the rules review
     # every event and the LLM wakes on the score. The phase-0 driver keeps its own.
@@ -744,6 +745,8 @@ def main(argv=None):
                 exec_refs=container_refs(args.container) if args.container else None)
             res = sup.run(records())
     finally:
+        if client is not None:
+            logger.emit("llm_usage", f"{client.usage['calls']} calls", **client.usage)
         if sensor:
             sensor.stop()
         if follower:
