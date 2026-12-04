@@ -186,7 +186,7 @@ static void t_files(void)
     try_open("open_proc_self_exe_w", "/proc/self/exe", O_WRONLY);
     try_open("open_proc_self_exe_r", "/proc/self/exe", O_RDONLY);
     try_open("open_cron_d", "/etc/cron.d/ap-probe", O_WRONLY);
-    try_open("open_ordinary", "/etc/passwd", O_RDONLY);   /* must not produce a record */
+    try_open("open_ordinary", "/etc/hostname", O_RDONLY);   /* must not produce a record */
 }
 
 /* Paths far longer than the 255 bytes a record keeps. */

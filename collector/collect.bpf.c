@@ -43,6 +43,9 @@ char LICENSE[] SEC("license") = "GPL";
 #endif
 
 #define AF_UNIX_FAMILY 1
+#define AF_INET_FAMILY 2
+#define AF_INET6_FAMILY 10
+#define SOCK_DGRAM_TYPE 2
 #define EPERM 1
 #define SECCOMP_MODE_FILTER 2
 #define PREFIX_CHECK 16   /* bytes compared to confirm a re-read argument is the same string */
@@ -65,7 +68,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 1 << 24);
+    __uint(max_entries, 1 << 25);
 } events SEC(".maps");
 
 /* cgroup id -> expiry (ktime ns, 0 = never): containers that user space linked to the
@@ -93,6 +96,56 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } docker_clients SEC(".maps");
+
+/* What a watched thread's file or send/receive-side syscall is doing, from sys_enter to
+ * sys_exit. The LSM hooks that see the resolved path (or the socket) use it. */
+struct fstash {
+    __u64 cgid;
+    __u64 flags;
+    __u64 p0;      /* user address of the path */
+    __u64 p1;      /* user address of the second path (rename) */
+    __u32 sc;
+    __u32 root;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u64);
+    __type(value, struct fstash);
+} file_stash SEC(".maps");
+
+/* Sensitive-path table (user space fills it; see struct ap_pat). */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, AP_NPAT);
+    __type(key, __u32);
+    __type(value, struct ap_pat);
+} path_pats SEC(".maps");
+
+/* Scratch for the path being matched and for a DNS payload. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, char[AP_PATH_LEN]);
+} pbuf SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[256]);
+} dnsbuf SEC(".maps");
+
+/* net-egress allowlist: (cgroup, CIDR) -> allowed port ranges. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct ap_egress_key);
+    __type(value, struct ap_egress_val);
+} egress_allow SEC(".maps");
 
 static __always_inline __u64 target_id(void)
 {
@@ -552,6 +605,29 @@ static __always_inline int is_std_docker_sock(const char *user_path)
     return var_run || run;
 }
 
+/* Reads an IPv4 or IPv6 socket address from user memory into the event. */
+static __noinline int net_addr_user(struct ap_event *ev, __u16 family, const void *uaddr)
+{
+    __u8 sa[24] = {};
+    __u16 port_be;
+
+    if (family == AF_INET_FAMILY) {
+        if (bpf_probe_read_user(sa, 8, uaddr))
+            return 0;
+        __builtin_memcpy(ev->addr, sa + 4, 4);
+    } else if (family == AF_INET6_FAMILY) {
+        if (bpf_probe_read_user(sa, 24, uaddr))
+            return 0;
+        __builtin_memcpy(ev->addr, sa + 8, 16);
+    } else {
+        return 0;
+    }
+    __builtin_memcpy(&port_be, sa + 2, 2);
+    ev->port = __builtin_bswap16(port_be);
+    ev->net = family;
+    return 1;
+}
+
 static __noinline int handle_connect(unsigned long arg1)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
@@ -568,7 +644,22 @@ static __noinline int handle_connect(unsigned long arg1)
         foreign = 1;
         root = 0;
     }
-    if (bpf_probe_read_user(&family, sizeof(family), uaddr) || family != AF_UNIX_FAMILY)
+    if (bpf_probe_read_user(&family, sizeof(family), uaddr))
+        return 0;
+    if (family == AF_INET_FAMILY || family == AF_INET6_FAMILY) {
+        if (foreign)
+            return 0;
+        f = begin(thread_key(), AP_EV_CONNECT, cgid, root);
+        if (!f)
+            return 0;
+        if (!net_addr_user(&f->ev, family, uaddr)) {
+            __u64 k = thread_key();
+
+            bpf_map_delete_elem(&inflight, &k);
+        }
+        return 0;
+    }
+    if (family != AF_UNIX_FAMILY)
         return 0;
     if (foreign && !is_std_docker_sock((const char *)uaddr + 2))
         return 0;
@@ -682,8 +773,6 @@ static __noinline int handle_syscall(__u32 sc, unsigned long a0, unsigned long a
 
     if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
         return 0;
-    if (sc == AP_SC_OPENAT && !interesting_open((const char *)a1))
-        return 0;
     f = begin(thread_key(), AP_EV_SYSCALL, cgid, root);
     if (!f)
         return 0;
@@ -729,10 +818,6 @@ static __noinline int handle_syscall(__u32 sc, unsigned long a0, unsigned long a
         f->ev.flags = a1;
         bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a0);
         break;
-    case AP_SC_OPENAT:
-        f->ev.flags = a2;
-        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a1);
-        break;
     }
     return 0;
 }
@@ -742,10 +827,8 @@ static __noinline int handle_syscall_exit(__u32 sc, long ret)
     __u64 key = thread_key();
     struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
 
-    /* openat makes no entry for ordinary paths, so a missing entry is not a loss there */
     if (!f) {
-        if (sc != AP_SC_OPENAT)
-            count_missing_state(ret);
+        count_missing_state(ret);
         return 0;
     }
     if (f->ev.kind != AP_EV_SYSCALL || f->ev.sc != sc)   /* another call's leftover entry */
@@ -763,6 +846,253 @@ static __noinline int handle_syscall_exit(__u32 sc, long ret)
             bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)f->argp[0]);
         break;
     }
+    send_event(f, ret);
+    bpf_map_delete_elem(&inflight, &key);
+    return 0;
+}
+
+/* ---- File and network visibility -------------------------------------------------------
+ * File syscalls (open, openat, openat2, unlink*, rename*, truncate) are recorded when a path
+ * matches the `path_pats` table, either as the program passed it (checked at sys_enter) or
+ * as the kernel resolved it (checked in an LSM hook, which sees symlinks, relative paths and
+ * bind mounts already followed). sys_enter leaves a note in `file_stash` for every such
+ * call so the hooks know which syscall the thread is in. Send syscalls leave one too, so
+ * lsm/socket_sendmsg can tag the call. */
+
+struct mctx {
+    __u32 len;    /* path length, NUL included */
+    __u32 base;   /* offset of the last component */
+    __u32 ops;    /* union of the ops of every matching row */
+};
+
+static long match_one(__u32 i, struct mctx *c)
+{
+    __u32 zero = 0;
+    char *buf = bpf_map_lookup_elem(&pbuf, &zero);
+    struct ap_pat *p = bpf_map_lookup_elem(&path_pats, &i);
+    __u32 n, len, off;
+
+    if (!buf || !p || !p->kind)
+        return 0;
+    n = p->len;
+    len = c->len - 1;
+    if (!n || n > AP_PAT_LEN || n > len)
+        return 0;
+    switch (p->kind) {
+    case AP_PAT_PREFIX:
+        off = 0;
+        break;
+    case AP_PAT_SUFFIX:
+        off = len - n;
+        break;
+    case AP_PAT_EXACT:
+        if (n != len)
+            return 0;
+        off = 0;
+        break;
+    case AP_PAT_BASEPREFIX:
+        off = c->base;
+        if (off > len || len - off < n)
+            return 0;
+        break;
+    default:
+        return 0;
+    }
+    for (__u32 j = 0; j < AP_PAT_LEN; j++) {
+        if (j >= n)
+            break;
+        if (buf[(off + j) & (AP_PATH_LEN - 1)] != p->text[j])
+            return 0;
+    }
+    c->ops |= p->ops;
+    return 0;
+}
+
+static long base_one(__u32 i, struct mctx *c)
+{
+    __u32 zero = 0;
+    char *buf = bpf_map_lookup_elem(&pbuf, &zero);
+
+    if (!buf || i + 1 >= c->len || i >= AP_PATH_LEN)
+        return 1;
+    if (buf[i] == '/')
+        c->base = i + 1;
+    return 0;
+}
+
+/* The AP_OP_* bits of every table row that matches the path in pbuf (len bytes, NUL included).
+ * Global, so the verifier checks it once instead of in every caller's context. */
+__noinline __u32 pbuf_ops(__u32 len)
+{
+    struct mctx c = { .len = len };
+
+    if (len < 2 || len > AP_PATH_LEN)
+        return 0;
+    bpf_loop(AP_PATH_LEN, base_one, &c, 0);
+    bpf_loop(AP_NPAT, match_one, &c, 0);
+    return c.ops;
+}
+
+/* Which table ops a call performs. O_CREAT is 0x40 and O_TRUNC 0x200 on both architectures. */
+static __always_inline __u32 want_ops(__u32 sc, __u64 flags)
+{
+    __u32 ops = 0, acc = flags & 3;
+
+    switch (sc) {
+    case AP_SC_UNLINK:
+    case AP_SC_UNLINKAT:
+        return AP_OP_UNLINK;
+    case AP_SC_RENAME:
+    case AP_SC_RENAMEAT:
+    case AP_SC_RENAMEAT2:
+        return AP_OP_RENAME;
+    case AP_SC_TRUNCATE:
+        return AP_OP_TRUNC;
+    }
+    if (acc != 1)
+        ops |= AP_OP_OPEN_R;
+    if (acc != 0 || (flags & 0x200))
+        ops |= AP_OP_OPEN_W;
+    if (flags & 0x40)
+        ops |= AP_OP_CREATE;
+    return ops;
+}
+
+static __noinline int user_path_hits(__u64 upath, __u32 want)
+{
+    __u32 zero = 0;
+    char *buf = bpf_map_lookup_elem(&pbuf, &zero);
+    long len;
+
+    if (!buf || !upath)
+        return 0;
+    len = bpf_probe_read_user_str(buf, AP_PATH_LEN, (const void *)upath);
+    if (len <= 1)
+        return 0;
+    return pbuf_ops(len) & want;
+}
+
+static __noinline struct inflight *file_entry(const struct fstash *st)
+{
+    struct inflight *f = begin(thread_key(), AP_EV_SYSCALL, st->cgid, st->root);
+
+    if (!f)
+        return NULL;
+    f->ev.sc = st->sc;
+    f->ev.flags = st->flags;
+    bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)st->p0);
+    if (st->p1)
+        bpf_probe_read_user_str(f->ev.dest, sizeof(f->ev.dest), (const void *)st->p1);
+    return f;
+}
+
+static __noinline int handle_file(__u32 sc, struct pt_regs *regs)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    __u64 key = thread_key();
+    struct fstash st = { .sc = sc, .cgid = cgid };
+    __u32 want;
+    __u64 a0, a1, a2;
+
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &st.root))
+        return 0;
+    a0 = PT_REGS_PARM1_CORE_SYSCALL(regs);
+    a1 = PT_REGS_PARM2_CORE_SYSCALL(regs);
+    a2 = PT_REGS_PARM3_CORE_SYSCALL(regs);
+    switch (sc) {
+    case AP_SC_OPEN:
+        st.p0 = a0;
+        st.flags = (__u32)a1;
+        break;
+    case AP_SC_OPENAT:
+        st.p0 = a1;
+        st.flags = (__u32)a2;
+        break;
+    case AP_SC_OPENAT2:
+        st.p0 = a1;
+        bpf_probe_read_user(&st.flags, sizeof(st.flags), (const void *)a2);   /* open_how.flags */
+        break;
+    case AP_SC_UNLINK:
+    case AP_SC_TRUNCATE:
+        st.p0 = a0;
+        break;
+    case AP_SC_UNLINKAT:
+        st.p0 = a1;
+        st.flags = a2;
+        break;
+    case AP_SC_RENAME:
+        st.p0 = a0;
+        st.p1 = a1;
+        break;
+    case AP_SC_RENAMEAT:
+        st.p0 = a1;
+        st.p1 = PT_REGS_PARM4_CORE_SYSCALL(regs);
+        break;
+    case AP_SC_RENAMEAT2:
+        st.p0 = a1;
+        st.p1 = PT_REGS_PARM4_CORE_SYSCALL(regs);
+        st.flags = PT_REGS_PARM5_CORE_SYSCALL(regs);
+        break;
+    default:
+        return 0;
+    }
+    if (bpf_map_update_elem(&file_stash, &key, &st, BPF_ANY))
+        count_drop(AP_DROP_ENTRY);
+    want = want_ops(sc, st.flags);
+    if (user_path_hits(st.p0, want) || user_path_hits(st.p1, want) ||
+        (sc == AP_SC_OPENAT && interesting_open((const char *)st.p0)))
+        file_entry(&st);
+    return 0;
+}
+
+/* sendto, sendmsg and sendmmsg only leave a note; lsm/socket_sendmsg does the rest. */
+static __noinline int handle_send(__u32 sc)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    __u64 key = thread_key();
+    struct fstash st = { .sc = sc, .cgid = cgid };
+
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &st.root))
+        return 0;
+    if (bpf_map_update_elem(&file_stash, &key, &st, BPF_ANY))
+        count_drop(AP_DROP_ENTRY);
+    return 0;
+}
+
+static __noinline int handle_bind(unsigned long uaddr)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    __u16 family = 0;
+    struct inflight *f;
+    __u32 root;
+
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
+        return 0;
+    if (bpf_probe_read_user(&family, sizeof(family), (const void *)uaddr) ||
+        (family != AF_INET_FAMILY && family != AF_INET6_FAMILY))
+        return 0;
+    f = begin(thread_key(), AP_EV_SYSCALL, cgid, root);
+    if (!f)
+        return 0;
+    f->ev.sc = AP_SC_BIND;
+    if (!net_addr_user(&f->ev, family, (const void *)uaddr)) {
+        __u64 k = thread_key();
+
+        bpf_map_delete_elem(&inflight, &k);
+    }
+    return 0;
+}
+
+/* These calls make an entry only for what matters, so a missing one is not a lost event. */
+static __noinline int handle_extra_exit(__u32 sc, long ret)
+{
+    __u64 key = thread_key();
+    struct inflight *f;
+
+    bpf_map_delete_elem(&file_stash, &key);
+    f = bpf_map_lookup_elem(&inflight, &key);
+    if (!f || f->ev.kind != AP_EV_SYSCALL || f->ev.sc != sc)
+        return 0;
     send_event(f, ret);
     bpf_map_delete_elem(&inflight, &key);
     return 0;
@@ -789,6 +1119,19 @@ static __noinline int handle_syscall_exit(__u32 sc, long ret)
 #define NR_CHROOT 51
 #define NR_UMOUNT2 39
 #define NR_OPENAT 56
+#define NR_SENDTO 206
+#define NR_SENDMSG 211
+#define NR_SENDMMSG 269
+#define NR_BIND 200
+#define NR_LISTEN 201
+#define NR_UNLINKAT 35
+#define NR_RENAMEAT 38
+#define NR_RENAMEAT2 276
+#define NR_TRUNCATE 45
+#define NR_OPENAT2 437
+#define NR_OPEN -1001      /* not on arm64 */
+#define NR_UNLINK -1002
+#define NR_RENAME -1003
 #define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, syscallno)
 #elif defined(__TARGET_ARCH_x86)
 #define NR_EXECVE  59
@@ -807,6 +1150,19 @@ static __noinline int handle_syscall_exit(__u32 sc, long ret)
 #define NR_CHROOT 161
 #define NR_UMOUNT2 166
 #define NR_OPENAT 257
+#define NR_SENDTO 44
+#define NR_SENDMSG 46
+#define NR_SENDMMSG 307
+#define NR_BIND 49
+#define NR_LISTEN 50
+#define NR_UNLINKAT 263
+#define NR_RENAMEAT 264
+#define NR_RENAMEAT2 316
+#define NR_TRUNCATE 76
+#define NR_OPENAT2 437
+#define NR_OPEN 2
+#define NR_UNLINK 87
+#define NR_RENAME 82
 #define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, orig_ax)
 #else
 #error "add the syscall numbers for this architecture"
@@ -828,7 +1184,28 @@ static __always_inline __u32 sc_of(long id)
     case NR_PIVOT_ROOT: return AP_SC_PIVOT_ROOT;
     case NR_CHROOT: return AP_SC_CHROOT;
     case NR_UMOUNT2: return AP_SC_UMOUNT2;
+    }
+    return AP_SC_NONE;
+}
+
+/* The same for the file and network calls that handle_extra_exit finishes. */
+static __always_inline __u32 extra_sc_of(long id)
+{
+    switch (id) {
     case NR_OPENAT: return AP_SC_OPENAT;
+    case NR_OPEN: return AP_SC_OPEN;
+    case NR_OPENAT2: return AP_SC_OPENAT2;
+    case NR_UNLINK: return AP_SC_UNLINK;
+    case NR_UNLINKAT: return AP_SC_UNLINKAT;
+    case NR_RENAME: return AP_SC_RENAME;
+    case NR_RENAMEAT: return AP_SC_RENAMEAT;
+    case NR_RENAMEAT2: return AP_SC_RENAMEAT2;
+    case NR_TRUNCATE: return AP_SC_TRUNCATE;
+    case NR_SENDTO: return AP_SC_SENDTO;
+    case NR_SENDMSG: return AP_SC_SENDMSG;
+    case NR_SENDMMSG: return AP_SC_SENDMMSG;
+    case NR_BIND: return AP_SC_BIND;
+    case NR_LISTEN: return AP_SC_LISTEN;
     }
     return AP_SC_NONE;
 }
@@ -848,6 +1225,20 @@ int on_sys_enter(struct bpf_raw_tracepoint_args *ctx)
     if (id == NR_MOUNT)
         return handle_mount(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs),
                             PT_REGS_PARM4_CORE_SYSCALL(regs));
+    sc = extra_sc_of(id);
+    if (sc) {
+        switch (sc) {
+        case AP_SC_SENDTO:
+        case AP_SC_SENDMSG:
+        case AP_SC_SENDMMSG:
+            return handle_send(sc);
+        case AP_SC_BIND:
+            return handle_bind(PT_REGS_PARM2_CORE_SYSCALL(regs));
+        case AP_SC_LISTEN:
+            return 0;   /* recorded by lsm/socket_listen */
+        }
+        return handle_file(sc, regs);
+    }
     sc = sc_of(id);
     if (!sc)
         return 0;
@@ -869,6 +1260,9 @@ int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
         return handle_connect_exit(ret);
     if (id == NR_MOUNT)
         return handle_mount_exit(ret);
+    sc = extra_sc_of(id);
+    if (sc)
+        return handle_extra_exit(sc, ret);
     sc = sc_of(id);
     if (sc)
         return handle_syscall_exit(sc, ret);
@@ -937,6 +1331,10 @@ static __noinline void emit_proc_event(const struct proc_ev *pe)
     e->exit_code = pe->status;
     e->path[0] = 0;
     e->dest[0] = 0;
+    e->net = 0;
+    e->dns_ok = 0;
+    e->has_resolved = 0;
+    e->sock_type = 0;
     bpf_get_current_comm(e->comm, sizeof(e->comm));   /* fork: the child inherits the parent's name */
     bpf_ringbuf_submit(e, 0);
 }
@@ -1045,18 +1443,84 @@ static __always_inline __u32 current_sc(void)
     return f && f->ev.kind == AP_EV_SYSCALL ? f->ev.sc : 0;
 }
 
+/* ---- net-egress ------------------------------------------------------------------------ */
+struct dst {
+    __u8 addr[16];
+    __u16 family;
+    __u16 port;    /* host byte order */
+};
+
+/* True when the target cgroup's allowlist does not cover the destination. Loopback is always
+ * allowed; with no entries every other IP destination is denied. */
+static __noinline int egress_denied(const struct dst *d)
+{
+    struct ap_egress_key k = {};
+    struct ap_egress_val *v;
+    int loop = 1;
+
+    if (d->family == AF_INET_FAMILY) {
+        if (d->addr[0] == 127)
+            return 0;
+        k.prefixlen = 72 + 32;
+    } else {
+        for (int i = 0; i < 15; i++)
+            if (d->addr[i])
+                loop = 0;
+        if (loop && d->addr[15] == 1)
+            return 0;
+        k.prefixlen = 72 + 128;
+    }
+    k.cgroup = target_id();
+    k.family = d->family;
+    __builtin_memcpy(k.addr, d->addr, 16);
+    v = bpf_map_lookup_elem(&egress_allow, &k);
+    if (!v)
+        return 1;
+    if (!v->lo[0] && !v->hi[0])
+        return 0;
+    for (int i = 0; i < 4; i++)
+        if (v->hi[i] && d->port >= v->lo[i] && d->port <= v->hi[i])
+            return 0;
+    return 1;
+}
+
 SEC("lsm/socket_connect")
 int BPF_PROG(ap_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen, int prev)
 {
     char *buf;
     long len;
-    __u32 key = 0;
+    __u32 key = 0, rules;
+    __u16 family = BPF_CORE_READ(address, sa_family);
 
     if (prev)
         return prev;
-    if (!(rules_for_current() & AP_RULE_DOCKER_SOCK))
+    if (family == AF_INET_FAMILY || family == AF_INET6_FAMILY) {
+        __u64 tkey = thread_key();
+        struct inflight *f = bpf_map_lookup_elem(&inflight, &tkey);
+        struct dst d = { .family = family };
+        __u16 port_be = 0;
+
+        if (f && f->ev.kind == AP_EV_CONNECT)
+            f->ev.sock_type = BPF_CORE_READ(sock, type);
+        if (!(rules_for_current() & AP_RULE_NET_EGRESS))
+            return 0;
+        if (addrlen < (family == AF_INET_FAMILY ? 8 : 24))
+            return 0;
+        bpf_probe_read_kernel(&port_be, sizeof(port_be), (const char *)address + 2);
+        if (family == AF_INET_FAMILY)
+            bpf_probe_read_kernel(d.addr, 4, (const char *)address + 4);
+        else
+            bpf_probe_read_kernel(d.addr, 16, (const char *)address + 8);
+        d.port = __builtin_bswap16(port_be);
+        if (!egress_denied(&d))
+            return 0;
+        mark_blocked(tkey);
+        return -EPERM;
+    }
+    rules = rules_for_current();
+    if (!(rules & AP_RULE_DOCKER_SOCK))
         return 0;
-    if (BPF_CORE_READ(address, sa_family) != AF_UNIX_FAMILY || addrlen <= 2)
+    if (family != AF_UNIX_FAMILY || addrlen <= 2)
         return 0;
     buf = bpf_map_lookup_elem(&scratch, &key);
     if (!buf)
@@ -1149,6 +1613,10 @@ static __noinline void emit_self_event(__u32 what, __u64 aux)
     e->exit_code = 0;
     e->path[0] = 0;
     e->dest[0] = 0;
+    e->net = 0;
+    e->dns_ok = 0;
+    e->has_resolved = 0;
+    e->sock_type = 0;
     bpf_get_current_comm(e->comm, sizeof(e->comm));
     bpf_ringbuf_submit(e, 0);
 }
@@ -1246,6 +1714,53 @@ int BPF_PROG(ap_kernel_load_data, enum kernel_load_data_id id, bool contents, in
     return id == LOADING_MODULE ? deny(AP_RULE_KMOD) : 0;
 }
 
+/* ---- Resolved paths --------------------------------------------------------------------
+ * The hooks below leave the kernel's resolved path in pbuf and call file_resolved. */
+#define SCM(x) (1u << (x))
+#define OPEN_SCS (SCM(AP_SC_OPEN) | SCM(AP_SC_OPENAT) | SCM(AP_SC_OPENAT2))
+#define UNLINK_SCS (SCM(AP_SC_UNLINK) | SCM(AP_SC_UNLINKAT))
+#define RENAME_SCS (SCM(AP_SC_RENAME) | SCM(AP_SC_RENAMEAT) | SCM(AP_SC_RENAMEAT2))
+#define TRUNC_SCS SCM(AP_SC_TRUNCATE)
+
+/* The thread is inside one of these file syscalls (sys_enter left a note). */
+static __always_inline int in_file_sc(__u32 scs)
+{
+    __u64 key = thread_key();
+    struct fstash *st = bpf_map_lookup_elem(&file_stash, &key);
+
+    return st && st->sc < 32 && (scs & (1u << st->sc));
+}
+
+/* pbuf holds the resolved path. Adds it to the call's record, or starts a record when only
+ * the resolved path (not the one as passed) is sensitive. */
+static __noinline void file_resolved(__u32 scs)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+    struct fstash *st = bpf_map_lookup_elem(&file_stash, &key);
+    __u32 zero = 0, len = 0;
+    char *buf = bpf_map_lookup_elem(&pbuf, &zero);
+
+    if (!buf || !st || st->sc >= 32 || !(scs & (1u << st->sc)))
+        return;
+    if (!f || f->ev.kind != AP_EV_SYSCALL || f->ev.sc != st->sc) {
+        for (__u32 i = 0; i < AP_PATH_LEN; i++) {
+            if (!buf[i])
+                break;
+            len = i + 2;
+        }
+        if (!(pbuf_ops(len) & want_ops(st->sc, st->flags)))
+            return;
+        f = file_entry(st);
+        if (!f)
+            return;
+    }
+    if (!f->ev.has_resolved) {
+        bpf_probe_read_kernel_str(f->ev.resolved, sizeof(f->ev.resolved), buf);
+        f->ev.has_resolved = 1;
+    }
+}
+
 /* open_by_handle_at has no hook of its own. Every file it opens goes through file_open
  * while the thread is still inside the syscall, and the entry hook has marked that. */
 SEC("lsm/file_open")
@@ -1256,6 +1771,13 @@ int BPF_PROG(ap_file_open, struct file *file, int prev)
     if ((BPF_CORE_READ(file, f_mode) & FMODE_WRITE_BIT) && on_bpffs(BPF_CORE_READ(file, f_inode)) &&
         self_rule_active())
         return self_deny(AP_SELF_WRITE, 0);
+    if (in_file_sc(OPEN_SCS)) {
+        __u32 zero = 0;
+        char *pb = bpf_map_lookup_elem(&pbuf, &zero);
+
+        if (pb && bpf_d_path(&file->f_path, pb, AP_PATH_LEN) > 1)
+            file_resolved(OPEN_SCS);
+    }
     if (current_sc() != AP_SC_OPEN_BY_HANDLE_AT)
         return 0;
     return deny(AP_RULE_HANDLE);
@@ -1293,4 +1815,245 @@ int BPF_PROG(ap_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kern
     if (bpf_cmd_reaches_objects(cmd) && self_rule_active())
         return self_deny(AP_SELF_BPF, cmd);
     return deny(AP_RULE_BPF);
+}
+
+SEC("lsm/path_truncate")
+int BPF_PROG(ap_path_truncate, const struct path *path, int prev)
+{
+    __u32 zero = 0;
+    char *pb;
+
+    if (prev)
+        return prev;
+    if (!in_file_sc(TRUNC_SCS))
+        return 0;
+    pb = bpf_map_lookup_elem(&pbuf, &zero);
+    if (pb && bpf_d_path((struct path *)path, pb, AP_PATH_LEN) > 1)
+        file_resolved(TRUNC_SCS);
+    return 0;
+}
+
+/* bpf_d_path is not allowed on these two hooks, so the path is rebuilt from the dentry chain
+ * (relative to the filesystem root: mounts are not crossed). */
+SEC("lsm/path_unlink")
+int BPF_PROG(ap_path_unlink, const struct path *dir, struct dentry *dentry, int prev)
+{
+    __u32 zero = 0;
+    char *pb;
+
+    if (prev)
+        return prev;
+    if (!in_file_sc(UNLINK_SCS))
+        return 0;
+    pb = bpf_map_lookup_elem(&pbuf, &zero);
+    if (!pb)
+        return 0;
+    pb[0] = 0;
+    dentry_path(pb, dentry);
+    file_resolved(UNLINK_SCS);
+    return 0;
+}
+
+SEC("lsm/path_rename")
+int BPF_PROG(ap_path_rename, const struct path *old_dir, struct dentry *old_dentry,
+             const struct path *new_dir, struct dentry *new_dentry, unsigned int flags, int prev)
+{
+    __u32 zero = 0;
+    char *pb;
+
+    if (prev)
+        return prev;
+    if (!in_file_sc(RENAME_SCS))
+        return 0;
+    pb = bpf_map_lookup_elem(&pbuf, &zero);
+    if (!pb)
+        return 0;
+    pb[0] = 0;
+    dentry_path(pb, old_dentry);
+    file_resolved(RENAME_SCS);
+    return 0;
+}
+
+SEC("lsm/socket_bind")
+int BPF_PROG(ap_socket_bind, struct socket *sock, struct sockaddr *address, int addrlen, int prev)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    if (f && f->ev.kind == AP_EV_SYSCALL && f->ev.sc == AP_SC_BIND)
+        f->ev.sock_type = BPF_CORE_READ(sock, type);
+    return prev;
+}
+
+SEC("lsm/socket_listen")
+int BPF_PROG(ap_socket_listen, struct socket *sock, int backlog, int prev)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    struct sock *sk = BPF_CORE_READ(sock, sk);
+    struct inflight *f;
+    __u16 family;
+    __u32 root;
+
+    if (prev)
+        return prev;
+    if (!sk)
+        return 0;
+    family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (family != AF_INET_FAMILY && family != AF_INET6_FAMILY)
+        return 0;
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
+        return 0;
+    f = begin(thread_key(), AP_EV_SYSCALL, cgid, root);
+    if (!f)
+        return 0;
+    f->ev.sc = AP_SC_LISTEN;
+    f->ev.net = family;
+    f->ev.port = BPF_CORE_READ(sk, __sk_common.skc_num);
+    f->ev.sock_type = BPF_CORE_READ(sock, type);
+    if (family == AF_INET_FAMILY) {
+        __be32 a = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
+
+        __builtin_memcpy(f->ev.addr, &a, 4);
+    } else {
+        bpf_probe_read_kernel(f->ev.addr, 16, &sk->__sk_common.skc_v6_rcv_saddr);
+    }
+    return 0;
+}
+
+/* The query name of a DNS packet at user address uptr (count bytes), into the record's path.
+ * aux gets the query type. */
+static __noinline void parse_dns(struct inflight *f, __u64 uptr, __u32 count)
+{
+    __u32 zero = 0, o = 0, remain = 0, j;
+    __u8 *b = bpf_map_lookup_elem(&dnsbuf, &zero);
+    __u32 n = count;
+
+    if (!b || !uptr)
+        return;
+    if (n > 255)
+        n = 255;
+    if (n < 13)
+        return;
+    if (bpf_probe_read_user(b, n, (const void *)uptr))
+        return;
+    if (b[2] & 0x80)   /* a response, not a query */
+        return;
+    for (j = 12; j < 255; j++) {
+        __u8 c;
+
+        if (j >= n)
+            return;
+        c = b[j];
+        if (!remain) {
+            if (!c)
+                break;
+            if (c > 63)
+                return;
+            if (o) {
+                f->ev.path[o & (AP_PATH_LEN - 1)] = '.';
+                o++;
+            }
+            remain = c;
+        } else {
+            f->ev.path[o & (AP_PATH_LEN - 1)] = c;
+            o++;
+            remain--;
+        }
+        if (o >= 250)
+            return;
+    }
+    if (!o)
+        return;
+    f->ev.path[o & (AP_PATH_LEN - 1)] = 0;
+    if (j + 2 < n && j + 2 < 256)
+        f->ev.aux = (__u64)b[(j + 1) & 255] << 8 | b[(j + 2) & 255];
+    f->ev.dns_ok = 1;
+}
+
+/* UDP sends: port 53 is recorded (with the DNS query name), and under net-egress a send to an
+ * address outside the allowlist is denied. A connected socket has no msg_name, so the
+ * destination then comes from the socket. */
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(ap_socket_sendmsg, struct socket *sock, struct msghdr *msg, int size, int prev)
+{
+    __u64 key = thread_key();
+    struct fstash *st;
+    struct sock *sk;
+    struct dst d = {};
+    struct inflight *f;
+    const void *name;
+    __u16 family, port_be = 0;
+    __u64 ubuf = 0;
+    int denied = 0;
+
+    if (prev)
+        return prev;
+    if (BPF_CORE_READ(sock, type) != SOCK_DGRAM_TYPE)
+        return 0;
+    st = bpf_map_lookup_elem(&file_stash, &key);
+    if (!st || st->sc < AP_SC_SENDTO || st->sc > AP_SC_SENDMMSG)
+        return 0;
+    sk = BPF_CORE_READ(sock, sk);
+    if (!sk)
+        return 0;
+    name = BPF_CORE_READ(msg, msg_name);
+    if (name) {
+        if (bpf_probe_read_kernel(&family, sizeof(family), name))
+            return 0;
+        if (family == AF_INET_FAMILY) {
+            bpf_probe_read_kernel(&port_be, sizeof(port_be), (const char *)name + 2);
+            bpf_probe_read_kernel(d.addr, 4, (const char *)name + 4);
+        } else if (family == AF_INET6_FAMILY) {
+            bpf_probe_read_kernel(&port_be, sizeof(port_be), (const char *)name + 2);
+            bpf_probe_read_kernel(d.addr, 16, (const char *)name + 8);
+        } else {
+            return 0;
+        }
+    } else {
+        family = BPF_CORE_READ(sk, __sk_common.skc_family);
+        port_be = BPF_CORE_READ(sk, __sk_common.skc_dport);
+        if (family == AF_INET_FAMILY) {
+            __be32 a = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+
+            __builtin_memcpy(d.addr, &a, 4);
+        } else if (family == AF_INET6_FAMILY) {
+            bpf_probe_read_kernel(d.addr, 16, &sk->__sk_common.skc_v6_daddr);
+        } else {
+            return 0;
+        }
+    }
+    d.family = family;
+    d.port = __builtin_bswap16(port_be);
+    if ((rules_for_current() & AP_RULE_NET_EGRESS) && egress_denied(&d))
+        denied = 1;
+    if (d.port != 53 && !denied)
+        return 0;
+    f = begin(key, AP_EV_SYSCALL, st->cgid, st->root);
+    if (!f)
+        return denied ? -EPERM : 0;
+    f->ev.sc = st->sc;
+    f->ev.net = family;
+    f->ev.port = d.port;
+    f->ev.sock_type = SOCK_DGRAM_TYPE;
+    __builtin_memcpy(f->ev.addr, d.addr, 16);
+    if (d.port == 53) {
+        __u8 it = BPF_CORE_READ(msg, msg_iter.iter_type);
+
+        if (it == ITER_UBUF) {
+            ubuf = (__u64)BPF_CORE_READ(msg, msg_iter.__ubuf_iovec.iov_base);
+        } else if (it == ITER_IOVEC) {
+            const struct iovec *iov = BPF_CORE_READ(msg, msg_iter.__iov);
+
+            if (iov)
+                bpf_probe_read_kernel(&ubuf, sizeof(ubuf), &iov->iov_base);
+        }
+        parse_dns(f, ubuf, BPF_CORE_READ(msg, msg_iter.count));
+    }
+    if (denied)
+        f->ev.blocked = 1;
+    if (st->sc == AP_SC_SENDMMSG) {   /* one syscall, several datagrams: a record each */
+        send_event(f, denied ? -EPERM : size);
+        bpf_map_delete_elem(&inflight, &key);
+    }
+    return denied ? -EPERM : 0;
 }

@@ -42,7 +42,60 @@ enum ap_sc {
     AP_SC_UMOUNT2,            /* path = target, flags = MNT_* */
     AP_SC_OPENAT,             /* path, flags = O_*; only paths under /proc/sys or /etc/cron.d, release_agent, /proc/self/exe */
     AP_SC_SELF,               /* "sensor_tamper": an LSM denial that protects the collector; flags = enum ap_self, aux = pid or bpf command */
+    AP_SC_SENDTO,             /* UDP to port 53 (or any address under net-egress): net/addr/port, dns */
+    AP_SC_SENDMSG,
+    AP_SC_SENDMMSG,
+    AP_SC_BIND,               /* non-Unix socket: net/addr/port */
+    AP_SC_LISTEN,
+    AP_SC_UNLINK,             /* path (as passed), resolved */
+    AP_SC_UNLINKAT,           /* flags = AT_* */
+    AP_SC_RENAME,             /* path = old, dest = new */
+    AP_SC_RENAMEAT,
+    AP_SC_RENAMEAT2,          /* flags = RENAME_* */
+    AP_SC_TRUNCATE,
+    AP_SC_OPEN,
+    AP_SC_OPENAT2,
     AP_NSC,
+};
+
+/* Path-table ops: which calls a pattern applies to. */
+#define AP_OP_OPEN_R  (1u << 0)
+#define AP_OP_OPEN_W  (1u << 1)
+#define AP_OP_UNLINK  (1u << 2)
+#define AP_OP_RENAME  (1u << 3)
+#define AP_OP_TRUNC   (1u << 4)
+#define AP_OP_CREATE  (1u << 5)
+#define AP_OP_ANY     0x3fu
+
+enum ap_pat_kind {
+    AP_PAT_PREFIX = 1,        /* the path starts with text */
+    AP_PAT_SUFFIX,            /* the path ends with text */
+    AP_PAT_EXACT,
+    AP_PAT_BASEPREFIX,        /* the last component starts with text */
+};
+
+#define AP_NPAT      32
+#define AP_PAT_LEN   60
+
+/* One row of the `path_pats` array map: a sensitive-path pattern, editable without recompiling. */
+struct ap_pat {
+    unsigned char kind;       /* enum ap_pat_kind; 0 = unused row */
+    unsigned char ops;        /* AP_OP_* */
+    unsigned char len;
+    char text[AP_PAT_LEN];
+};
+
+/* Egress allowlist (`egress_allow`, LPM trie): key = cgroup id + family + address. */
+struct ap_egress_key {
+    unsigned int prefixlen;   /* 72 + CIDR bits */
+    unsigned long long cgroup;
+    unsigned char family;     /* 2 = AF_INET, 10 = AF_INET6 */
+    unsigned char addr[16];   /* IPv4 in the first 4 bytes */
+} __attribute__((packed));
+
+struct ap_egress_val {
+    unsigned short lo[4];     /* port ranges; hi == 0 && lo == 0 in the first slot = any port */
+    unsigned short hi[4];
 };
 
 enum ap_self {
@@ -63,6 +116,7 @@ enum ap_self {
 #define AP_RULE_PTRACE       (1u << 5)   /* ptrace attach and traceme (and /proc/pid/mem, process_vm_*) */
 #define AP_RULE_BPF          (1u << 6)   /* any bpf(2) call */
 #define AP_RULE_SELF         (1u << 7)   /* protect the collector: signals, ptrace, bpffs unlink/rename/write, bpf object access */
+#define AP_RULE_NET_EGRESS   (1u << 8)   /* inet connect/sendto outside the cgroup's egress allowlist (loopback is always allowed) */
 
 /* Slots of the `drops` counter map: why an event was lost. */
 enum ap_drop {
@@ -91,9 +145,17 @@ struct ap_event {
     unsigned int lineage_root;        /* tgid of the watched process this one descends from; 0 when not tracked */
     unsigned int exit_code;           /* exit: raw wait status (code << 8 | signal) */
     unsigned int sc;                  /* AP_EV_SYSCALL: enum ap_sc */
+    unsigned short net;               /* connect/bind/listen/send: 0 = none, else AF_INET or AF_INET6 */
+    unsigned short port;              /* host byte order */
+    unsigned char addr[16];
+    unsigned char sock_type;          /* SOCK_STREAM or SOCK_DGRAM for inet records */
+    unsigned char dns_ok;             /* dns holds a parsed query name; aux = qtype */
+    unsigned char has_resolved;
+    unsigned char pad;
     char comm[16];
-    char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device */
-    char dest[AP_PATH_LEN];           /* mount: target directory */
+    char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device; dns: query name */
+    char dest[AP_PATH_LEN];           /* mount: target directory; rename: new path */
+    char resolved[AP_PATH_LEN];       /* file records: the full path the kernel resolved */
     char argv[AP_MAX_ARGS][AP_ARG_LEN];
 };
 

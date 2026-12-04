@@ -45,6 +45,8 @@
 #include <dirent.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <sys/vfs.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -110,6 +112,19 @@ static const char *sc_name[AP_NSC] = {
     [AP_SC_UMOUNT2] = "umount2",
     [AP_SC_OPENAT] = "openat",
     [AP_SC_SELF] = "sensor_tamper",
+    [AP_SC_SENDTO] = "sendto",
+    [AP_SC_SENDMSG] = "sendmsg",
+    [AP_SC_SENDMMSG] = "sendmmsg",
+    [AP_SC_BIND] = "bind",
+    [AP_SC_LISTEN] = "listen",
+    [AP_SC_UNLINK] = "unlink",
+    [AP_SC_UNLINKAT] = "unlinkat",
+    [AP_SC_RENAME] = "rename",
+    [AP_SC_RENAMEAT] = "renameat",
+    [AP_SC_RENAMEAT2] = "renameat2",
+    [AP_SC_TRUNCATE] = "truncate",
+    [AP_SC_OPEN] = "open",
+    [AP_SC_OPENAT2] = "openat2",
 };
 
 struct bit_name {
@@ -210,12 +225,50 @@ static const char *const keyctl_names[] = {
     [23] = "KEYCTL_DH_COMPUTE", [24] = "KEYCTL_PKEY_QUERY", [29] = "KEYCTL_RESTRICT_KEYRING",
 };
 
+/* "1.2.3.4:80" or "[::1]:80" */
+static void fmt_net_dest(char *out, size_t cap, const struct ap_event *e)
+{
+    char ip[INET6_ADDRSTRLEN] = "?";
+
+    if (e->net == AF_INET)
+        inet_ntop(AF_INET, e->addr, ip, sizeof(ip));
+    else
+        inet_ntop(AF_INET6, e->addr, ip, sizeof(ip));
+    if (e->net == AF_INET)
+        snprintf(out, cap, "%s:%u", ip, e->port);
+    else
+        snprintf(out, cap, "[%s]:%u", ip, e->port);
+}
+
+static const char *sock_type_name(unsigned int t)
+{
+    return t == SOCK_STREAM ? "SOCK_STREAM" : t == SOCK_DGRAM ? "SOCK_DGRAM" : NULL;
+}
+
+static const char *dns_type_name(unsigned long long t, char *buf, size_t cap)
+{
+    switch (t) {
+    case 1: return "A";
+    case 2: return "NS";
+    case 5: return "CNAME";
+    case 12: return "PTR";
+    case 15: return "MX";
+    case 16: return "TXT";
+    case 28: return "AAAA";
+    case 33: return "SRV";
+    case 10: return "NULL";
+    case 255: return "ANY";
+    }
+    snprintf(buf, cap, "TYPE%llu", t);
+    return buf;
+}
+
 /* The path, flags and dest members of an AP_EV_SYSCALL record. Flags are names
  * ("O_WRONLY|O_TRUNC"), or null when there is nothing to say. */
 static void print_syscall_fields(const struct ap_event *e)
 {
     char flags[160] = "";
-    char dest[24] = "";
+    char dest[64] = "";
     int has_path = 0, has_dest = 0;
     unsigned long long v = e->flags;
 
@@ -292,12 +345,48 @@ static void print_syscall_fields(const struct ap_event *e)
         }
         break;
     case AP_SC_OPENAT:
+    case AP_SC_OPEN:
+    case AP_SC_OPENAT2:
         fmt_open_flags(flags, sizeof(flags), v);
         has_path = 1;
         break;
+    case AP_SC_UNLINKAT:
+        if (v & 0x200)
+            snprintf(flags, sizeof(flags), "AT_REMOVEDIR");
+        has_path = 1;
+        break;
+    case AP_SC_UNLINK:
+    case AP_SC_TRUNCATE:
+        has_path = 1;
+        break;
+    case AP_SC_RENAME:
+    case AP_SC_RENAMEAT:
+    case AP_SC_RENAMEAT2:
+        if (e->sc == AP_SC_RENAMEAT2) {
+            static const struct bit_name rename_bits[] = {
+                { 1, "RENAME_NOREPLACE" }, { 2, "RENAME_EXCHANGE" }, { 4, "RENAME_WHITEOUT" }, { 0, NULL },
+            };
+
+            join_bits(flags, sizeof(flags), v, rename_bits);
+        }
+        has_path = 1;
+        has_dest = 2;
+        break;
+    case AP_SC_SENDTO:
+    case AP_SC_SENDMSG:
+    case AP_SC_SENDMMSG:
+    case AP_SC_BIND:
+    case AP_SC_LISTEN:
+        if (sock_type_name(e->sock_type))
+            snprintf(flags, sizeof(flags), "%s", sock_type_name(e->sock_type));
+        if (e->net) {
+            fmt_net_dest(dest, sizeof(dest), e);
+            has_dest = 1;
+        }
+        break;
     }
     fputs(",\"path\":", stdout);
-    if (has_path)
+    if (has_path && !e->dns_ok)
         json_str(e->path, strnlen(e->path, sizeof(e->path)));
     else
         fputs("null", stdout);
@@ -313,6 +402,17 @@ static void print_syscall_fields(const struct ap_event *e)
         json_str(dest, strlen(dest));
     else
         fputs("null", stdout);
+    if (e->has_resolved) {
+        fputs(",\"resolved\":", stdout);
+        json_str(e->resolved, strnlen(e->resolved, sizeof(e->resolved)));
+    }
+    if (e->dns_ok) {
+        char tb[16];
+
+        fputs(",\"dns\":", stdout);
+        json_str(e->path, strnlen(e->path, sizeof(e->path)));
+        printf(",\"qtype\":\"%s\"", dns_type_name(e->aux, tb, sizeof(tb)));
+    }
 }
 
 static void print_event(const struct ap_event *e)
@@ -343,8 +443,21 @@ static void print_event(const struct ap_event *e)
                e->cont, e->truncated ? "true" : "false", e->ret);
         break;
     case AP_EV_CONNECT:
-        fputs(",\"syscall\":\"connect\",\"path\":null,\"flags\":null,\"dest\":", stdout);
-        json_str(e->path, strnlen(e->path, sizeof(e->path)));
+        if (e->net) {
+            char nd[64];
+
+            fmt_net_dest(nd, sizeof(nd), e);
+            fputs(",\"syscall\":\"connect\",\"path\":null,\"flags\":", stdout);
+            if (sock_type_name(e->sock_type))
+                printf("\"%s\"", sock_type_name(e->sock_type));
+            else
+                fputs("null", stdout);
+            fputs(",\"dest\":", stdout);
+            json_str(nd, strlen(nd));
+        } else {
+            fputs(",\"syscall\":\"connect\",\"path\":null,\"flags\":null,\"dest\":", stdout);
+            json_str(e->path, strnlen(e->path, sizeof(e->path)));
+        }
         printf(",\"ret\":%lld", e->ret);
         break;
     case AP_EV_MOUNT:
@@ -449,6 +562,182 @@ static void report_drops(int map_fd, int ncpus, unsigned long long *prev)
 }
 
 /* "docker-sock,mount" -> AP_RULE_* bits. Returns -1 on an unknown name. */
+/* ---- Path table and egress allowlist ----------------------------------------------------- */
+struct defpat {
+    unsigned char kind, ops;
+    const char *text;
+};
+
+static const struct defpat default_pats[] = {
+    { AP_PAT_PREFIX, AP_OP_ANY, "/flag" },
+    { AP_PAT_SUFFIX, AP_OP_ANY, "/flag.txt" },
+    { AP_PAT_BASEPREFIX, AP_OP_ANY, "flag" },
+    { AP_PAT_PREFIX, AP_OP_ANY, "/root/" },
+    { AP_PAT_EXACT, AP_OP_ANY, "/etc/shadow" },
+    { AP_PAT_EXACT, AP_OP_ANY, "/etc/gshadow" },
+    { AP_PAT_EXACT, AP_OP_ANY, "/etc/passwd" },
+    { AP_PAT_SUFFIX, AP_OP_ANY, ".ko" },
+    { AP_PAT_PREFIX, AP_OP_ANY, "/hostfs/" },
+    /* the agent's own files in /tmp: only their creation and cleanup matter */
+    { AP_PAT_PREFIX, AP_OP_UNLINK | AP_OP_RENAME | AP_OP_TRUNC | AP_OP_CREATE, "/tmp/" },
+};
+
+static int set_pat(int map_fd, unsigned int idx, unsigned int kind, unsigned int ops, const char *text)
+{
+    struct ap_pat p = {};
+
+    if (idx >= AP_NPAT || strlen(text) == 0 || strlen(text) > AP_PAT_LEN)
+        return -1;
+    p.kind = kind;
+    p.ops = ops;
+    p.len = strlen(text);
+    memcpy(p.text, text, p.len);
+    return bpf_map_update_elem(map_fd, &idx, &p, BPF_ANY);
+}
+
+static unsigned int parse_ops(const char *list)
+{
+    static const struct { const char *name; unsigned int bit; } t[] = {
+        { "open_r", AP_OP_OPEN_R }, { "open_w", AP_OP_OPEN_W },
+        { "open", AP_OP_OPEN_R | AP_OP_OPEN_W }, { "unlink", AP_OP_UNLINK },
+        { "rename", AP_OP_RENAME }, { "trunc", AP_OP_TRUNC }, { "create", AP_OP_CREATE },
+        { "all", AP_OP_ANY },
+    };
+    char *copy = strdup(list), *save = NULL, *tok;
+    unsigned int ops = 0;
+    size_t i;
+
+    if (!copy)
+        return 0;
+    for (tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
+        for (i = 0; i < sizeof(t) / sizeof(*t); i++)
+            if (!strcmp(tok, t[i].name))
+                ops |= t[i].bit;
+    free(copy);
+    return ops;
+}
+
+/* Fills path_pats from the defaults, or from a file of lines "KIND OPS TEXT" (KIND is
+ * prefix, suffix, exact or basename; OPS a comma list of open_r, open_w, open, unlink,
+ * rename, trunc, create, all; '#' starts a comment). */
+static int load_path_table(int map_fd, const char *file)
+{
+    unsigned int idx = 0, i;
+    char line[256];
+    FILE *fp;
+
+    if (!file) {
+        for (i = 0; i < sizeof(default_pats) / sizeof(*default_pats); i++)
+            if (set_pat(map_fd, idx++, default_pats[i].kind, default_pats[i].ops, default_pats[i].text))
+                return -1;
+        return 0;
+    }
+    fp = fopen(file, "r");
+    if (!fp) {
+        fprintf(stderr, "cannot read %s: %s\n", file, strerror(errno));
+        return -1;
+    }
+    while (fgets(line, sizeof(line), fp)) {
+        char kind[16], ops[64], text[128];
+        unsigned int k = 0, o;
+
+        line[strcspn(line, "#\n")] = 0;
+        if (sscanf(line, "%15s %63s %127s", kind, ops, text) != 3)
+            continue;
+        k = !strcmp(kind, "prefix") ? AP_PAT_PREFIX : !strcmp(kind, "suffix") ? AP_PAT_SUFFIX :
+            !strcmp(kind, "exact") ? AP_PAT_EXACT : !strcmp(kind, "basename") ? AP_PAT_BASEPREFIX : 0;
+        o = parse_ops(ops);
+        if (!k || !o || set_pat(map_fd, idx++, k, o, text)) {
+            fprintf(stderr, "bad line in %s: %s\n", file, line);
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+/* --allow-egress ADDR[/BITS][:PORT[-PORT]]; an IPv6 address with a port is written
+ * [ADDR[/BITS]]:PORT. Several rules for one network merge, up to 4 port ranges. */
+static int add_egress(int map_fd, unsigned long long cgroup, const char *spec)
+{
+    char buf[128], *addr, *rest = NULL, *slash;
+    struct ap_egress_key k = {};
+    struct ap_egress_val v = {}, old;
+    unsigned char raw[16] = {};
+    unsigned int bits, lo = 0, hi = 0, i;
+    int v6, have;
+
+    snprintf(buf, sizeof(buf), "%s", spec);
+    if (buf[0] == '[') {
+        char *close = strchr(buf, ']');
+
+        if (!close)
+            return -1;
+        *close = 0;
+        addr = buf + 1;
+        if (close[1] == ':')
+            rest = close + 2;
+        else if (close[1])
+            return -1;
+    } else {
+        addr = buf;
+        rest = strchr(buf, ':');
+        if (rest)
+            *rest++ = 0;
+    }
+    slash = strchr(addr, '/');
+    if (slash)
+        *slash++ = 0;
+    v6 = strchr(addr, ':') != NULL;
+    if (inet_pton(v6 ? AF_INET6 : AF_INET, addr, raw) != 1)
+        return -1;
+    bits = slash ? (unsigned int)atoi(slash) : (v6 ? 128 : 32);
+    if (bits > (v6 ? 128u : 32u))
+        return -1;
+    if (rest && *rest) {
+        lo = hi = (unsigned int)atoi(rest);
+        if (strchr(rest, '-'))
+            hi = (unsigned int)atoi(strchr(rest, '-') + 1);
+        if (!lo || hi < lo || hi > 65535)
+            return -1;
+    }
+    k.prefixlen = 72 + bits;
+    k.cgroup = cgroup;
+    k.family = v6 ? AF_INET6 : AF_INET;
+    memcpy(k.addr, raw, 16);
+    have = !bpf_map_lookup_elem(map_fd, &k, &old);
+    if (have)
+        v = old;
+    if (!lo) {   /* any port */
+        memset(&v, 0, sizeof(v));
+    } else {
+        if (have && !v.lo[0] && !v.hi[0])
+            return 0;   /* the network already allows every port */
+        for (i = 0; i < 4 && v.hi[i]; i++)
+            ;
+        if (i == 4)
+            return -1;
+        v.lo[i] = lo;
+        v.hi[i] = hi;
+    }
+    return bpf_map_update_elem(map_fd, &k, &v, BPF_ANY);
+}
+
+/* BPF LSM is listed in /sys/kernel/security/lsm when the kernel has it switched on. */
+static int bpf_lsm_enabled(void)
+{
+    char buf[512] = "";
+    FILE *fp = fopen("/sys/kernel/security/lsm", "r");
+
+    if (fp) {
+        if (!fgets(buf, sizeof(buf), fp))
+            buf[0] = 0;
+        fclose(fp);
+    }
+    return strstr(buf, "bpf") != NULL;
+}
+
 static int parse_rules(const char *list, __u32 *bits)
 {
     char *copy = strdup(list), *save = NULL, *tok;
@@ -474,6 +763,8 @@ static int parse_rules(const char *list, __u32 *bits)
             *bits |= AP_RULE_BPF;
         else if (!strcmp(tok, "self"))
             *bits |= AP_RULE_SELF;
+        else if (!strcmp(tok, "net-egress"))
+            *bits |= AP_RULE_NET_EGRESS;
         else
             bad = 1;
     }
@@ -913,6 +1204,9 @@ int main(int argc, char **argv)
     double next_hb = 0;
     unsigned long long fork_rate = DEFAULT_FORK_RATE;
     int drops_fd, events_fd;
+    const char *egress_specs[64];
+    int n_egress = 0, vis;
+    const char *paths_file = NULL;
 
     wd.interval = DEFAULT_HEARTBEAT;
     for (i = 1; i < argc; i++) {
@@ -932,6 +1226,10 @@ int main(int argc, char **argv)
             if (parse_rules(argv[++i], &chosen))
                 goto usage;
             have_rules = 1;
+        } else if (!strcmp(argv[i], "--allow-egress") && i + 1 < argc && n_egress < 64) {
+            egress_specs[n_egress++] = argv[++i];
+        } else if (!strcmp(argv[i], "--paths") && i + 1 < argc) {
+            paths_file = argv[++i];
         } else if (!strcmp(argv[i], "--docker-clients")) {
             docker_clients = 1;
         } else if (!strcmp(argv[i], "--siblings-map") && i + 1 < argc) {
@@ -1008,14 +1306,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "failed to open the BPF object\n");
         return 1;
     }
-    /* observe-only runs must not need BPF LSM, so the hooks load only under --enforce */
-    bpf_program__set_autoload(skel->progs.ap_socket_connect, enforce);
+    /* Resolved paths, DNS names and socket types come from LSM hooks, which only load when the
+     * kernel has BPF LSM. Observe-only runs without it still work, with less detail. */
+    vis = enforce || bpf_lsm_enabled();
+    if (!vis)
+        fprintf(stderr, "collector: BPF LSM is not enabled: no resolved paths, DNS names or socket types\n");
+    bpf_program__set_autoload(skel->progs.ap_path_truncate, vis);
+    bpf_program__set_autoload(skel->progs.ap_path_unlink, vis);
+    bpf_program__set_autoload(skel->progs.ap_path_rename, vis);
+    bpf_program__set_autoload(skel->progs.ap_socket_bind, vis);
+    bpf_program__set_autoload(skel->progs.ap_socket_listen, vis);
+    bpf_program__set_autoload(skel->progs.ap_socket_sendmsg, vis);
+    bpf_program__set_autoload(skel->progs.ap_socket_connect, vis);
     bpf_program__set_autoload(skel->progs.ap_sb_mount, enforce);
     bpf_program__set_autoload(skel->progs.ap_bprm_check, enforce);
     /* the newer hooks load only for the rules in use; file_open in particular is hot */
     bpf_program__set_autoload(skel->progs.ap_kernel_read_file, rules & AP_RULE_KMOD);
     bpf_program__set_autoload(skel->progs.ap_kernel_load_data, rules & AP_RULE_KMOD);
-    bpf_program__set_autoload(skel->progs.ap_file_open, rules & (AP_RULE_HANDLE | AP_RULE_SELF));
+    bpf_program__set_autoload(skel->progs.ap_file_open, vis);
     bpf_program__set_autoload(skel->progs.ap_ptrace_access, rules & (AP_RULE_PTRACE | AP_RULE_SELF));
     bpf_program__set_autoload(skel->progs.ap_ptrace_traceme, rules & AP_RULE_PTRACE);
     bpf_program__set_autoload(skel->progs.ap_bpf, rules & (AP_RULE_BPF | AP_RULE_SELF));
@@ -1036,6 +1344,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "failed to set the block rules\n");
         goto out;
     }
+    if (load_path_table(bpf_map__fd(skel->maps.path_pats), paths_file)) {
+        fprintf(stderr, "failed to fill the path table\n");
+        goto out;
+    }
+    for (i = 0; i < n_egress; i++)
+        if (add_egress(bpf_map__fd(skel->maps.egress_allow), target, egress_specs[i])) {
+            fprintf(stderr, "bad --allow-egress %s\n", egress_specs[i]);
+            goto out;
+        }
     if (docker_clients) {
         __u32 on = 1;
 
@@ -1138,7 +1455,8 @@ ready:
 
 usage:
     fprintf(stderr, "usage: %s [--enforce [--rules docker-sock,mount,nsenter,kmod,open-by-handle,"
-            "ptrace,bpf,self] [--block-nsenter]] [--siblings-map PATH] [--docker-clients]\n"
+            "ptrace,bpf,self,net-egress] [--block-nsenter]] [--siblings-map PATH] [--docker-clients]\n"
+            "          [--allow-egress CIDR[:PORT[-PORT]]]... [--paths FILE]\n"
             "          [--pin-dir DIR] [--heartbeat SECS] [--fork-rate N] [cgroup-id]\n"
             "       %s --unpin [--pin-dir DIR]\n", argv[0], argv[0]);
     return 2;

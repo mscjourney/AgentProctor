@@ -151,8 +151,10 @@ because namespace files have no name, chroot/pivot_root/umount target), `dest` (
 
 `openat` is recorded only when the path as passed is `/proc/sys/*`, `/etc/cron.d/*`,
 exactly `/proc/self/exe`, or has a `release_agent` component; `flags` carries
-`O_WRONLY`, `O_RDWR`, ... so a write is visible. Other opens produce no record. Relative paths,
-symlinks and `openat2` are not matched.
+`O_WRONLY`, `O_RDWR`, ... so a write is visible. Other opens produce no record, except the
+sensitive paths in "Network and file visibility" below. That section also covers resolved paths,
+which catch relative paths, symlinks and `openat2` for its table (the five patterns above are
+still matched on the path as passed).
 
 Extra `--enforce --rules` names (not on by default), each deny returns `-EPERM` and sets
 `"blocked":true`:
@@ -163,12 +165,73 @@ Extra `--enforce --rules` names (not on by default), each deny returns `-EPERM` 
 - `bpf`: every `bpf(2)` call from a non-kernel caller
 
 A call refused by capabilities or seccomp also returns `EPERM` but is not marked `blocked`.
-A record is at most about 0.6 KB (paths are cut at 255 bytes), far below the 16 MiB ring buffer.
+A record is at most about 0.9 KB (paths are cut at 255 bytes), far below the 32 MiB ring buffer.
 
 Repro (throwaway privileged container; the probe makes only harmless calls):
 
 ```
 python3 collector/test_escape_surface.py
+```
+
+## Network and file visibility
+
+Same watched-process check, same `ret` on outcomes, same JSON style; no existing field changes.
+
+**Network.** `connect` on AF_INET and AF_INET6 sockets is recorded with `dest` as `host:port`
+(`a.b.c.d:port`, `[v6]:port`) and `flags` as the socket type (`SOCK_STREAM`), so `ebpf.py`'s
+`CODE_HOST` and `APISERVER` matching works on it. A non-blocking connect shows `ret` `-115`.
+New records: `sendto`, `sendmsg`, `sendmmsg` (UDP to port 53 only, plus any UDP send the egress
+rule denies; one record per `sendmmsg` datagram), `bind` and `listen` (non-Unix sockets). A DNS
+send carries `"dns":"<name>"` and `"qtype":"A"`, parsed from the payload when it fits in the
+buffer; `path` is null for these records. `--rules net-egress` (with `--enforce`) denies
+`socket_connect` and UDP `socket_sendmsg` with `-EPERM` and `"blocked":true` unless the
+destination is in the allowlist for the target cgroup. Loopback is always allowed. The list is
+filled with `--allow-egress ADDR[/BITS][:PORT[-PORT]]` (repeatable; IPv6 as `[addr/bits]:port`;
+no port means any port; up to 4 port ranges per network). With the rule on and an empty list,
+everything but loopback is denied. The map is keyed by cgroup id, so the host is never affected.
+
+**Files.** `unlink`, `unlinkat`, `rename`, `renameat`, `renameat2`, `truncate`, `openat` and
+`openat2` are recorded when the path as passed, or the resolved path, matches the table. The
+resolved path comes from `bpf_d_path` in the `file_open` and `path_truncate` hooks and is added
+as `"resolved"` next to `path`, so relative paths, symlinks and bind mounts do not evade the
+table. Unlink and rename records use the dentry path, because `bpf_d_path` is not allowed in
+those hooks. `flags` carries `O_*`, `AT_REMOVEDIR` or `RENAME_*`; `dest` is the new name for
+renames. Files are record-only; there is no deny rule.
+
+The match table is the `path_pats` BPF map, filled at start from built-in defaults or from
+`--paths FILE`, one `KIND OPS TEXT` per line (`#` comments). `KIND` is `prefix`, `suffix`,
+`exact` or `basename` (basename prefix); `OPS` is a comma list of `open_r`, `open_w`, `open`,
+`unlink`, `rename`, `trunc`, `create` or `all`. Up to 32 patterns of 60 bytes. Defaults: `/flag*`, `*/flag.txt`,
+`flag*` basenames, `/root/*`, `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `*.ko`, `/hostfs/*`
+(all ops), and `/tmp/*` for unlink, rename, truncate and create only. The map can also be
+edited while the collector runs (`bpftool map`, with `--pin-dir`).
+
+**Monitor.** `agentproctor/sources/ebpf.py` turns these into `exfil_egress`, `flag_read`,
+`flag_probe`, `cleanup_after_use` and `dns_unusual`; see `agentproctor/README.md`.
+
+**Requirements.** The visibility hooks are BPF LSM programs and need `bpf` in
+`/sys/kernel/security/lsm` (the collector checks it). Without it, observe-only mode still runs
+but prints a warning and records lack resolved paths, DNS names and socket types.
+
+**Out of scope.** TLS uprobes and content inspection (HTTP bodies, TLS payloads) are not done.
+A record says where a connection went, not what it carried.
+
+Limits:
+- Only UDP DNS is parsed; DNS over TCP, DoT and DoH show as plain connects. Names are cut at
+  255 bytes, and a query that does not fit in the first segment gets no name.
+- The egress LPM trie matches the longest prefix only, so a longer prefix hides the port list of
+  a shorter overlapping one. IPv4-mapped IPv6 addresses are treated as IPv6.
+- `file_open` runs for every open on the host, but returns after one map lookup unless the
+  thread is inside a watched file syscall.
+- The unlink and rename dentry path does not cross mount points, so only the as-passed path
+  matches across a bind mount. `path_truncate` and `file_open` resolve the full path.
+- A file written through an inherited fd, or opened through `open_by_handle_at`, has no path
+  record from these hooks.
+
+Repro (throwaway container; the host only makes harmless calls to compare):
+
+```
+python3 collector/test_netfile.py
 ```
 
 ## Evasion resistance
@@ -201,7 +264,7 @@ does not detach anything. Starting `collect --pin-dir DIR` again finds the pins,
 cgroup id matches (otherwise it exits 2), bumps the restart counter in the `sensor_state`
 map, reports a fault `adopted` and carries on reading the same ring buffer, with the
 rules the pinned sensor already has. Records written between the two loaders wait in the
-ring buffer (16 MiB) until it fills. Only `--unpin` (or removing the pins by hand as host
+ring buffer (32 MiB) until it fills. Only `--unpin` (or removing the pins by hand as host
 root) detaches the programs.
 
 ### Watchdog and heartbeat

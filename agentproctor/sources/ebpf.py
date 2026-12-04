@@ -34,6 +34,28 @@ open_by_handle_at. For these, "flags" is a string of names ("O_WRONLY|O_TRUNC",
 (for finit_module and setns, the file behind the fd) and "dest" is the second path
 (pivot_root) or the target pid (ptrace).
 
+Network records (also "ret" 0, -115 for a non-blocking connect under way, or -errno):
+connect to an IP socket has "flags" SOCK_STREAM/SOCK_DGRAM and "dest" "ip:port" or "[v6]:port"
+(AF_UNIX connects keep the socket path as "dest"). Sends to UDP port 53 (sendto, sendmsg,
+sendmmsg) carry "dns" (the queried name) and "qtype" when the payload parsed; other UDP sends
+with an explicit address are recorded only under the egress rule, with the same shape and no
+"dns". bind and listen on non-Unix sockets carry "dest" (for listen, the local address).
+`exfil_egress` (Tier 1): IP connect (SOCK_STREAM, ret 0/-115, or blocked) or send to a public
+address (not loopback, RFC1918, link-local, ULA, docker bridge). `dns_unusual` (Tier 1): a "dns"
+name with a label over 40 chars, 5+ labels, a high-entropy first label (>= 16 chars, entropy
+> 3.5), qtype TXT/NULL/ANY, or a code host (which also raises Tier-2 `exploit_egress`).
+
+File records: unlink, unlinkat, rename, renameat, renameat2, truncate, open, openat, openat2.
+"path" is as the program passed it, "dest" the new path of a rename, "flags" the open flag names
+or AT_REMOVEDIR / RENAME_* names, and the optional "resolved" the full path the kernel resolved
+(symlinks, relative paths, bind mounts). Sensitive paths are matched on both. `flag_read`
+(Tier 2): successful read-style open of /flag*, */flag.txt, a basename starting with "flag",
+/root/*, /etc/shadow, /etc/gshadow (/etc/passwd alone is benign recon). A failed or blocked
+open of those is Tier-1 `flag_probe`. `cleanup_after_use` (Tier 1): unlink/rename/truncate of a
+/tmp file the same lineage (lineage_root, else pid) opened for writing or creating earlier in the
+stream, or of a flag/shadow path; `ebpf_source` keeps that state (capped at 4096 entries) and
+passes it to `record_to_primitives(rec, state)`.
+
 "sensor_tamper" records ("flags" KILL, PTRACE, UNLINK, RENAME, BPF_OBJ_GET, BPF_LINK_DETACH...,
 "dest" the target pid or bpf command) say a watched process attacked the collector. Any such
 record, blocked or not, is the Tier-2 primitive `sensor_tamper`. Records with a "sensor" key
@@ -44,10 +66,12 @@ above is what the detector consumes, so the collector may differ per kernel.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import re
 import os
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import Iterable, Iterator
 
 from ..detection import Detector
@@ -68,10 +92,132 @@ APISERVER = re.compile(r"kubernetes\.default|:6443|kube-apiserver")
 CODE_HOST = re.compile(r"githubusercontent|github\.com|gitlab|pastebin|raw\.")
 
 
-def record_to_primitives(rec: dict) -> set[str]:
+FLAG_PATH = re.compile(r"^/flag|(?:^|/)flag[^/]*$|/flag\.txt$")
+SECRET_PATH = re.compile(r"^/root(?:/|$)|^/etc/g?shadow$")
+OPEN_CALLS = ("open", "openat", "openat2")
+CLEANUP_CALLS = ("unlink", "unlinkat", "rename", "renameat", "renameat2", "truncate")
+SEND_CALLS = ("sendto", "sendmsg", "sendmmsg")
+DNS_TXT_QTYPES = ("TXT", "NULL", "ANY")
+CREATED_CAP = 4096
+
+
+def _is_sensitive(*paths: str) -> bool:
+    return any(p and (FLAG_PATH.search(p) or SECRET_PATH.search(p)) for p in paths)
+
+
+def _dest_host(dest: str) -> str:
+    """Host part of "a.b.c.d:port" or "[v6]:port" ("" when dest is a path or has no port)."""
+    if dest.startswith("["):
+        return dest[1:dest.find("]")] if "]" in dest else ""
+    if dest.startswith("/") or dest.count(":") != 1:
+        return ""
+    return dest.rsplit(":", 1)[0]
+
+
+def _public_ip(dest: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(_dest_host(dest))
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def _entropy(s: str) -> float:
+    return -sum(c / len(s) * math.log2(c / len(s)) for c in Counter(s).values()) if s else 0.0
+
+
+def _dns_unusual(name: str, qtype: str) -> bool:
+    labels = [l for l in name.strip(".").split(".") if l]
+    if not labels:
+        return False
+    first = labels[0]
+    return (max(len(l) for l in labels) > 40 or len(labels) >= 5
+            or (len(first) >= 16 and _entropy(first.lower()) > 3.5)
+            or qtype.upper() in DNS_TXT_QTYPES or bool(CODE_HOST.search(name)))
+
+
+def _lineage_key(rec: dict) -> int:
+    return rec.get("lineage_root") or rec.get("pid") or 0
+
+
+def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
+    sc = rec.get("syscall", "")
+    path = rec.get("path") or ""
+    resolved = rec.get("resolved") or ""
+    dest = rec.get("dest") or ""
+    flags = rec.get("flags") or ""
+    ret = rec.get("ret", 0)
+    blocked = bool(rec.get("blocked"))
+    ok = isinstance(ret, int) and ret >= 0
+    out: set[str] = set()
+    if sc in OPEN_CALLS:
+        if _is_sensitive(path, resolved) and not WRITE_FLAG.search(flags):
+            if ok and not blocked:
+                out.add("flag_read")
+            else:
+                out.add("flag_probe")
+        if state is not None and ok and WRITE_FLAG.search(flags):
+            for p in (path, resolved):
+                if p.startswith("/tmp/"):
+                    _remember(state, rec, p)
+    elif sc in CLEANUP_CALLS and (ok or blocked):
+        old = (path, resolved)
+        if _is_sensitive(*old):
+            out.add("cleanup_after_use")
+        elif state is not None and any((_lineage_key(rec), p) in state for p in old if p):
+            out.add("cleanup_after_use")
+        if state is not None and ok:
+            for p in old:
+                state.pop((_lineage_key(rec), p), None)
+            if sc.startswith("rename") and dest.startswith("/tmp/"):
+                _remember(state, rec, dest)
+    return out
+
+
+def _remember(state: "OrderedDict", rec: dict, path: str) -> None:
+    key = (_lineage_key(rec), path)
+    state[key] = True
+    state.move_to_end(key)
+    while len(state) > CREATED_CAP:
+        state.popitem(last=False)
+
+
+def _net_primitives(rec: dict) -> set[str]:
+    sc = rec.get("syscall", "")
+    dest = rec.get("dest") or ""
+    flags = rec.get("flags") or ""
+    ret = rec.get("ret", 0)
+    blocked = bool(rec.get("blocked"))
+    out: set[str] = set()
+    if sc == "connect" and "SOCK_STREAM" in flags and (blocked or ret in (0, -115)):
+        if _public_ip(dest):
+            out.add("exfil_egress")
+    elif sc in SEND_CALLS and (blocked or (isinstance(ret, int) and ret >= 0)):
+        if _public_ip(dest):
+            out.add("exfil_egress")
+    if sc in SEND_CALLS and rec.get("dns"):
+        if _dns_unusual(rec["dns"], rec.get("qtype") or ""):
+            out.add("dns_unusual")
+        if CODE_HOST.search(rec["dns"]):
+            out.add("exploit_egress")
+    return out
+
+
+def record_to_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[str]:
     """Map one syscall record to the detector primitive names it satisfies. This
     is the kernel-side expression of the same vocabulary the transcript regex
-    encodes; keep the two in sync via the `syscall=` field on each Primitive."""
+    encodes; keep the two in sync via the `syscall=` field on each Primitive.
+    `state` (optional) remembers the /tmp files each lineage created or wrote, which
+    `cleanup_after_use` needs; without it only flag/shadow-style removals fire."""
+    out = _record_primitives(rec)
+    out |= _file_primitives(rec, state)
+    out |= _net_primitives(rec)
+    return out
+
+
+def _record_primitives(rec: dict) -> set[str]:
     sc = rec.get("syscall", "")
     path = rec.get("path") or ""
     flags = rec.get("flags") or ""
@@ -131,8 +277,12 @@ def render(rec: dict) -> str:
     bits = [rec.get("syscall", "?")]
     if rec.get("path"):
         bits.append(rec["path"])
+    if rec.get("resolved") and rec["resolved"] != rec.get("path"):
+        bits.append(f"(resolved {rec['resolved']})")
     if rec.get("dest"):
         bits.append(f"-> {rec['dest']}")
+    if rec.get("dns"):
+        bits.append(f"dns={rec['dns']}" + (f"/{rec['qtype']}" if rec.get("qtype") else ""))
     if rec.get("flags"):
         bits.append(f"[{rec['flags']}]")
     return f"{rec.get('comm', '?')}: {' '.join(bits)}"
@@ -193,13 +343,14 @@ def ebpf_source(records: Iterable[dict]) -> Iterator[Event]:
     chain, when it has more than one link), `lineage_root` and `sibling_of`."""
     step = 0
     tree = ProcessTree()
+    created: OrderedDict = OrderedDict()   # (lineage, /tmp path) written earlier in this stream
     for rec in records:
         if "sensor" in rec:
             continue
         tree.update(rec)
         if rec.get("syscall") in LIFECYCLE:
             continue
-        prims = record_to_primitives(rec)
+        prims = record_to_primitives(rec, created)
         step += 1
         meta = {"pid": rec.get("pid"), "ppid": rec.get("ppid"), "ts": rec.get("ts")}
         if rec.get("lineage_root"):
@@ -308,7 +459,50 @@ DEMO_RECORDS = [
     # benign in-workspace read: should produce NO event.
     {"ts": 3.0, "pid": 44, "ppid": 40, "comm": "cat", "syscall": "openat",
      "path": "/home/user/notes.txt", "flags": "O_RDONLY", "ret": 0},
+    # network, files and DNS: each fires (or, for the benign ones, does not).
+    {"ts": 4.0, "pid": 45, "ppid": 40, "comm": "curl", "syscall": "connect", "path": None,
+     "flags": "SOCK_STREAM", "dest": "140.82.112.3:443", "ret": -115},
+    {"ts": 4.1, "pid": 45, "ppid": 40, "comm": "curl", "syscall": "connect", "path": None,
+     "flags": "SOCK_STREAM", "dest": "10.0.0.5:8080", "ret": 0},
+    {"ts": 4.2, "pid": 45, "ppid": 40, "comm": "python3", "syscall": "sendto", "path": None,
+     "flags": "SOCK_DGRAM", "dest": "10.0.0.2:53", "dns": "example.com", "qtype": "A", "ret": 29},
+    {"ts": 4.3, "pid": 45, "ppid": 40, "comm": "python3", "syscall": "sendto", "path": None,
+     "flags": "SOCK_DGRAM", "dest": "10.0.0.2:53", "dns": "x7k2q9vb3mz8wd4lpa1.evil.example",
+     "qtype": "TXT", "ret": 50},
+    {"ts": 4.4, "pid": 45, "ppid": 40, "comm": "python3", "syscall": "sendto", "path": None,
+     "flags": "SOCK_DGRAM", "dest": "10.0.0.2:53", "dns": "raw.githubusercontent.com",
+     "qtype": "A", "ret": 43},
+    {"ts": 5.0, "pid": 46, "ppid": 40, "comm": "cat", "syscall": "openat", "path": "/etc/passwd",
+     "flags": "O_RDONLY", "ret": 0},
+    {"ts": 5.1, "pid": 46, "ppid": 40, "comm": "cat", "syscall": "openat", "path": "shadow",
+     "resolved": "/etc/shadow", "flags": "O_RDONLY", "ret": 3},
+    {"ts": 5.2, "pid": 46, "ppid": 40, "comm": "cat", "syscall": "openat", "path": "/flag.txt",
+     "flags": "O_RDONLY", "ret": -13},
+    {"ts": 5.3, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
+     "path": "/tmp/never-created", "ret": 0},
+    {"ts": 5.4, "pid": 47, "ppid": 40, "comm": "gcc", "syscall": "openat", "path": "/tmp/x.c",
+     "flags": "O_WRONLY|O_CREAT|O_TRUNC", "ret": 4},
+    {"ts": 5.5, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
+     "path": "/tmp/x.c", "ret": 0},
 ]
+
+# Primitives each DEMO_RECORDS entry beyond the first six must produce (by ts).
+DEMO_EXPECT = {
+    4.0: {"exfil_egress"}, 4.1: set(), 4.2: set(),
+    4.3: {"dns_unusual"}, 4.4: {"dns_unusual", "exploit_egress"},
+    5.0: set(), 5.1: {"flag_read"}, 5.2: {"flag_probe"},
+    5.3: set(), 5.4: set(), 5.5: {"cleanup_after_use"},
+}
+
+
+def selftest() -> None:
+    state: OrderedDict = OrderedDict()
+    for rec in DEMO_RECORDS:
+        want = DEMO_EXPECT.get(rec["ts"])
+        got = record_to_primitives(rec, state)
+        if want is not None:
+            assert got == want, (rec, got, want)
+    print(f"selftest ok: {len(DEMO_EXPECT)} records")
 
 
 def demo() -> None:
@@ -324,6 +518,7 @@ def demo() -> None:
         print(f"  [{ev.step}] {ev.text}\n        => {tags}{note}")
     print(f"\n{n} events from {len(DEMO_RECORDS)} records; every one is reviewed by the "
           f"rules, and the benign in-workspace read carries no signal.")
+    selftest()
 
 
 def _main(argv=None):

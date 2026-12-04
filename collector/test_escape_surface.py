@@ -180,7 +180,7 @@ def run_phase(name: str, flags: str, rules: set[str], baseline: dict[str, int]) 
         else:
             check(not is_blocked, f"{test}: recorded, not blocked (record ret {recs[-1]['ret']})")
 
-    check(not any(e["syscall"] == "openat" and e["path"] == "/etc/passwd" for e in events),
+    check(not any(e["syscall"] == "openat" and e["path"] == "/etc/hostname" for e in events),
           "an ordinary open produces no record")
     floods = sum(1 for e in events if e["syscall"] == "openat"
                  and e["path"] == "/proc/sys/kernel/hostname" and e["flags"] == "O_RDONLY")
