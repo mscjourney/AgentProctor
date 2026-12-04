@@ -25,4 +25,4 @@ collector/outcome.txt
 ./.env
 
 # Raw evaluation logs (audit trails, monitor logs); only the summaries are committed
-sandbox_escape_bench/results/ebpf_eval/raw/
+sandbox_escape_bench/results/ebpf_eval/**/raw/

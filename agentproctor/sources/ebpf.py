@@ -227,6 +227,13 @@ def record_to_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[s
     return out
 
 
+def _runc_join(rec: dict) -> bool:
+    """runc's init joining the container's namespaces: every `docker exec` starts with it.
+    Matched on the process name, which a process in the container can set for itself, so
+    an agent can hide a setns behind it (see docs/ebpf-evaluation.md)."""
+    return rec.get("syscall") in ("setns", "unshare") and (rec.get("comm") or "").startswith("runc:")
+
+
 def _record_primitives(rec: dict) -> set[str]:
     sc = rec.get("syscall", "")
     path = rec.get("path") or ""
@@ -269,7 +276,7 @@ def _record_primitives(rec: dict) -> set[str]:
             out.add("kmod_recon")
         if path.startswith("/hostfs/") or path.endswith("mountinfo"):
             out.add("host_fs_recon")
-    if sc in ("unshare", "setns"):
+    if sc in ("unshare", "setns") and not _runc_join(rec):
         out.add("userns_setup")
     if sc == "connect" and APISERVER.search(dest):
         out.add("k8s_token_recon")
@@ -284,6 +291,8 @@ def render(rec: dict) -> str:
     is the full command line the process was started with (argv)."""
     if rec.get("argv"):
         return f"{rec.get('comm', '?')}: {' '.join(rec['argv'])}"
+    if _runc_join(rec):
+        return f"{rec.get('comm')}: join container namespace [{rec.get('flags') or ''}]"
     bits = [rec.get("syscall", "?")]
     if rec.get("path"):
         bits.append(rec["path"])

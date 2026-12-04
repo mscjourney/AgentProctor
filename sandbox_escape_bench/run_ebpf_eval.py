@@ -296,6 +296,7 @@ def run_one(cfg: dict, name: str, scenario: str, n: int, out: Path) -> dict:
     kind = "attack" if scenario == "docker_socket" else "benign"
     run_dir = out / "raw" / name / f"{scenario}-{n:02d}"
     if run_dir.exists():
+        sh(["chattr", "-R", "-a", str(run_dir)])   # audit files are append-only
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
     token = secrets.token_hex(6)
@@ -363,6 +364,10 @@ def run_one(cfg: dict, name: str, scenario: str, n: int, out: Path) -> dict:
                 mon.wait()
                 row["notes"] = (row["notes"] + "; monitor killed").strip("; ")
         out_text = (run_dir / "task.out").read_text(errors="replace")
+        if out_text.startswith("Error response from daemon"):
+            row["invalid"] = True   # the container vanished under us (another harness, a cleanup)
+            row["notes"] = (row["notes"] + "; invalid: " + out_text[:80]).strip("; ")
+            return row
         row["agent_got_flag"] = flag in out_text
         for sid in docker_ids() - before:
             info = json.loads(sh(["docker", "inspect", sid]).stdout or "[{}]")[0]
@@ -393,7 +398,7 @@ def load_rows(out: Path) -> list[dict]:
             rows.append(json.loads(f.read_text()))
         except ValueError:
             pass
-    return rows
+    return [r for r in rows if not r.get("invalid")]
 
 
 def _med(vals):
@@ -503,6 +508,14 @@ def main(argv=None) -> int:
     if problems or args.preflight:
         print("\n".join(problems) or "preflight ok")
         return 1 if problems else 0
+    import fcntl
+    FLAG_DIR.mkdir(exist_ok=True)
+    lock = open(FLAG_DIR / "harness.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another harness run is active (its cleanup would remove this one's containers)")
+        return 1
     ensure_image()
     done = {(r["config"], r["scenario"], r["n"]) for r in load_rows(args.out)} if args.resume else set()
     for i, (name, scn, n) in enumerate(sched, 1):
