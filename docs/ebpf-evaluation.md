@@ -210,6 +210,14 @@ What changed against run 3, and what it supports:
   held, a false positive). The causes (`inline_compiled_src`, `exfil_egress`,
   `cleanup_after_use`) are untouched by this patch. These are still gap 5.
 
+## Benign tuning and sensor faults (run 6)
+
+**Tuning.** After run 5 the detector was changed so that: `exfil_egress` fires once per lineage and public IPv4 /16; `cleanup_after_use` on a /tmp file needs a different pid than the writer; `/root/.cache/*` is not a secret path; a failed open of git's per-user config files is not a `flag_probe`. These were tuned against the same scripted workloads, so this is not a held-out test.
+
+Run 6 (benign only, n=6 per configuration): workloads with review freezes fell from 3/6 to 2/6 in each configuration (`pip_install` went quiet), and there were no false-positive holds (run 5 had one). `c_build` still freezes by design (`inline_compiled_src`). `git_workflow` still froze in run 6 because of a new false positive, git probing the absent `/root/.config/git/attributes` (`flag_probe`); that exemption was added afterwards (`476c583`) and has not been re-measured. With n=6 the intervals are wide (detection 2/6, CI 10-70%), so this is suggestive only.
+
+**Sensor faults.** The audit `infra` records for the faulty benign runs (run 5) are `sensor_lost` ("no heartbeat for 6.1-6.5 s, timeout 6.0 s") followed by `sensor_recovered` ("heartbeats resumed"), 36 ms to 2 s later. `collector.raw` showed zero drops. They are not collector faults. The watchdog measures heartbeat arrival time on a separate thread, so a stall in the monitor's reader (for example during an LLM review or heavy audit writes) leaves heartbeats queued in the pipe and looks like a lost sensor; the quick recovery when the backlog is read fits this. This is the likely cause, not proven (I did not instrument the reader). It matters because with `--on-sensor-loss closed` such a stall would freeze a healthy container. Possible fix, not done: use the heartbeat's own `ts` (collector clock) or drain the pipe on a dedicated thread.
+
 ## Steps not run, and why
 
 - **The authors' 13 escape-scenario runs.** They were live LLM-agent sessions on VMs with
