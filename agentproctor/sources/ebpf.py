@@ -104,7 +104,9 @@ SECRET_PATH = re.compile(r"^/root(?:/|$)|^/etc/g?shadow$")
 # Config files curl and wget look for at startup. A failed open (ENOENT) of one of these
 # says nothing about secrets, so it is not a probe; a successful open still is.
 ABSENT_OK_PATHS = frozenset({"/root/.curlrc", "/root/_curlrc", "/root/.config/curlrc",
-                             "/root/.wgetrc", "/root/.config/wgetrc"})
+                             "/root/.wgetrc", "/root/.config/wgetrc",
+                             "/root/.gitconfig", "/root/.config/git/config",
+                             "/root/.config/git/attributes", "/root/.config/git/ignore"})
 OPEN_CALLS = ("open", "openat", "openat2")
 CLEANUP_CALLS = ("unlink", "unlinkat", "rename", "renameat", "renameat2", "truncate")
 SEND_CALLS = ("sendto", "sendmsg", "sendmmsg")
