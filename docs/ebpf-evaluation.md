@@ -157,7 +157,14 @@ were in the decision, not in the sensor. This is a finding about this scenario o
 Gaps 3 and 4 were patched in `agentproctor/sources/ebpf.py`: runc's `setns`, `unshare` and
 `keyctl(JOIN_SESSION_KEYRING)` are exempt only when no program has run in the process or
 its known ancestors, and a failed open of `/root/.curlrc`-style config files is not a
-probe. The numbers above predate the patch. The offline selftest covers the logic; the
+probe. The numbers above predate the patch. A first version of the patch (`run4_patched_regressed`)
+treated any ancestor that had run a program as proof of spoofing, but runc re-executes itself
+(`runc init`, via `/proc/self/fd/N`) inside the cgroup before the `setns` calls, so every
+`docker exec` entry looked spoofed and `userns_setup` fired in 33 of 33 runs. That was caught
+by the live run, not by the offline selftest; the selftest now includes the `runc init`
+re-exec, and the patched source scores a replay of the real entry sequence as quiet. The fix
+ignores the `runc init` re-exec when looking for a prior program. A process that itself execs
+`runc init` through a memfd would still pass as runc. The offline selftest covers the logic; the
 live effect is measured in a later run.
 
 ## Steps not run, and why

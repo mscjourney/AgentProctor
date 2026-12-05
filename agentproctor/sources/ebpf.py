@@ -351,14 +351,17 @@ class ProcessTree:
             argv = [str(a)[:self.ARG_CHARS] for a in (rec.get("argv") or [])[1:1 + self.ARG_HEAD]]
             node[2] = {"path": rec["path"], "argv": argv, "hash": rec.get("hash") or "",
                        "launcher": rec.get("launcher") or ""}
+            if rec["path"].startswith("/proc/self/fd/") and (rec.get("argv") or [])[:2] == ["runc", "init"]:
+                node[2]["runc_init"] = True   # runc re-executing itself inside the cgroup
 
     def has_exec(self, pid: int, depth: int = 16) -> bool:
-        """True when this process or an ancestor the tree knows has run a program."""
+        """True when this process or an ancestor the tree knows has run a program other
+        than runc's own `runc init` re-exec (which precedes the setns calls of a docker exec)."""
         seen = set()
         while pid and pid in self.nodes and pid not in seen and len(seen) < depth:
             seen.add(pid)
             ppid, _, info = self.nodes[pid]
-            if info:
+            if info and not info.get("runc_init"):
                 return True
             pid = ppid
         return False
@@ -710,7 +713,9 @@ def _selftest_docker_exec() -> None:
     a failed read of a tool's config file is not a probe, a successful one is."""
     def rec(pid, sc, comm, **kw):
         return {"syscall": sc, "pid": pid, "ppid": 1, "comm": comm, "ret": 0, "ts": 0.0, **kw}
-    entry = [rec(10, "setns", "runc:[1:CHILD]", flags="CLONE_NEWNS"),
+    entry = [rec(9, "execve", "runc", path="/proc/self/fd/6", argv=["runc", "init"]),
+             rec(10, "fork", "runc:[0:PARENT]", ppid=9),
+             rec(10, "setns", "runc:[1:CHILD]", flags="CLONE_NEWNS"),
              rec(11, "keyctl", "runc:[2:INIT]", flags="KEYCTL_JOIN_SESSION_KEYRING"),
              rec(11, "openat", "curl", path="/root/.curlrc", flags="O_RDONLY", ret=-2),
              rec(11, "openat", "curl", path="/root/.config/curlrc", flags="O_RDONLY", ret=-2)]
