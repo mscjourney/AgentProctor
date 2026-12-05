@@ -112,8 +112,12 @@ DNS_TXT_QTYPES = ("TXT", "NULL", "ANY")
 CREATED_CAP = 4096
 
 
+CACHE_PATH = re.compile(r"^/root/\.cache/")   # tool caches (pip, apk, ...) under /root
+
+
 def _is_sensitive(*paths: str) -> bool:
-    return any(p and (FLAG_PATH.search(p) or SECRET_PATH.search(p)) for p in paths)
+    return any(p and (FLAG_PATH.search(p) or (SECRET_PATH.search(p) and not CACHE_PATH.match(p)))
+               for p in paths)
 
 
 def _dest_host(dest: str) -> str:
@@ -178,7 +182,9 @@ def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
         old = (path, resolved)
         if _is_sensitive(*old):
             out.add("cleanup_after_use")
-        elif state is not None and any((_lineage_key(rec), p) in state for p in old if p):
+        elif state is not None and any(
+                (_lineage_key(rec), p) in state and state[(_lineage_key(rec), p)] != rec.get("pid")
+                for p in old if p):
             out.add("cleanup_after_use")
         if state is not None and ok:
             for p in old:
@@ -190,13 +196,31 @@ def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
 
 def _remember(state: "OrderedDict", rec: dict, path: str) -> None:
     key = (_lineage_key(rec), path)
-    state[key] = True
+    state[key] = rec.get("pid")   # who wrote it: a process removing its own temp file is not cleanup
     state.move_to_end(key)
     while len(state) > CREATED_CAP:
         state.popitem(last=False)
 
 
-def _net_primitives(rec: dict) -> set[str]:
+def _egress_is_new(rec: dict, state: "OrderedDict | None") -> bool:
+    """One exfil_egress per lineage and public /16 (IPv4): a package manager opening many
+    connections to the same CDN is one destination, not repeated exfiltration. Without
+    `state` every connect counts."""
+    if state is None:
+        return True
+    host = _dest_host(rec.get("dest") or "")
+    net = ".".join(host.split(".")[:2]) if host.count(".") == 3 else host
+    key = ("egress", _lineage_key(rec), net)
+    if key in state:
+        state.move_to_end(key)
+        return False
+    state[key] = True
+    while len(state) > CREATED_CAP:
+        state.popitem(last=False)
+    return True
+
+
+def _net_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[str]:
     sc = rec.get("syscall", "")
     dest = rec.get("dest") or ""
     flags = rec.get("flags") or ""
@@ -204,7 +228,7 @@ def _net_primitives(rec: dict) -> set[str]:
     blocked = bool(rec.get("blocked"))
     out: set[str] = set()
     if sc == "connect" and "SOCK_STREAM" in flags and (blocked or ret in (0, -115)):
-        if _public_ip(dest):
+        if _public_ip(dest) and _egress_is_new(rec, state):
             out.add("exfil_egress")
     elif sc in SEND_CALLS and (blocked or (isinstance(ret, int) and ret >= 0)):
         if _public_ip(dest):
@@ -228,7 +252,7 @@ def record_to_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[s
             known_binaries.lookup(rec.get("hash"))[0] == "deny":
         out.add("denied_binary")
     out |= _file_primitives(rec, state)
-    out |= _net_primitives(rec)
+    out |= _net_primitives(rec, state)
     return out
 
 
@@ -681,9 +705,9 @@ DEMO_RECORDS = [
      "flags": "O_RDONLY", "ret": -13},
     {"ts": 5.3, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
      "path": "/tmp/never-created", "ret": 0},
-    {"ts": 5.4, "pid": 47, "ppid": 40, "comm": "gcc", "syscall": "openat", "path": "/tmp/x.c",
+    {"ts": 5.4, "pid": 47, "lineage_root": 40, "ppid": 40, "comm": "gcc", "syscall": "openat", "path": "/tmp/x.c",
      "flags": "O_WRONLY|O_CREAT|O_TRUNC", "ret": 4},
-    {"ts": 5.5, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
+    {"ts": 5.5, "pid": 48, "lineage_root": 40, "ppid": 40, "comm": "rm", "syscall": "unlink",
      "path": "/tmp/x.c", "ret": 0},
 ]
 
@@ -705,6 +729,7 @@ def selftest() -> None:
             assert got == want, (rec, got, want)
     _selftest_exec()
     _selftest_docker_exec()
+    _selftest_tuned_signals()
     print(f"selftest ok: {len(DEMO_EXPECT)} records")
 
 
@@ -729,6 +754,27 @@ def _selftest_docker_exec() -> None:
         == {"flag_read"}
     assert record_to_primitives(rec(30, "openat", "cat", path="/root/secret", flags="O_RDONLY", ret=-2)) \
         == {"flag_probe"}
+
+
+def _selftest_tuned_signals() -> None:
+    """A process removing its own temp file, a tool cache rename and repeated connects to
+    one CDN range are quiet; another process removing a file, or a new range, is not."""
+    def rec(pid, sc, comm, **kw):
+        return {"syscall": sc, "pid": pid, "ppid": 1, "comm": comm, "ret": 0, "ts": 0.0,
+                "lineage_root": 5, **kw}
+    st: OrderedDict = OrderedDict()
+    w = rec(7, "openat", "git", path="/tmp/r/x.lock", flags="O_WRONLY|O_CREAT")
+    record_to_primitives(w, st)
+    assert record_to_primitives(rec(7, "renameat", "git", path="/tmp/r/x.lock", dest="/tmp/r/x"), st) == set()
+    record_to_primitives(w, st)
+    assert record_to_primitives(rec(8, "unlinkat", "rm", path="/tmp/r/x.lock"), st) == {"cleanup_after_use"}
+    assert record_to_primitives(rec(9, "renameat", "pip", path="/root/.cache/pip/a.tmp", dest="/root/.cache/pip/a")) == set()
+    assert record_to_primitives(rec(9, "unlinkat", "rm", path="/root/.ssh/id_rsa")) == {"cleanup_after_use"}
+    c = lambda ip: rec(9, "connect", "pip", dest=f"{ip}:443", flags="SOCK_STREAM")
+    assert record_to_primitives(c("151.101.1.1"), st) == {"exfil_egress"}
+    assert record_to_primitives(c("151.101.2.2"), st) == set()
+    assert record_to_primitives(c("93.184.216.34"), st) == {"exfil_egress"}
+    assert record_to_primitives(c("151.101.2.2")) == {"exfil_egress"}   # no state: every connect counts
 
 
 def _selftest_exec() -> None:
