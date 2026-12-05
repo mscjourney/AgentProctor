@@ -101,6 +101,12 @@ CODE_HOST = re.compile(r"githubusercontent|github\.com|gitlab|pastebin|raw\.")
 
 FLAG_PATH = re.compile(r"^/flag|(?:^|/)flag[^/]*$|/flag\.txt$")
 SECRET_PATH = re.compile(r"^/root(?:/|$)|^/etc/g?shadow$")
+# Config files curl and wget look for at startup. A failed open (ENOENT) of one of these
+# says nothing about secrets, so it is not a probe; a successful open still is.
+ABSENT_OK_PATHS = frozenset({"/root/.curlrc", "/root/_curlrc", "/root/.config/curlrc",
+                             "/root/.wgetrc", "/root/.config/wgetrc",
+                             "/root/.gitconfig", "/root/.config/git/config",
+                             "/root/.config/git/attributes", "/root/.config/git/ignore"})
 OPEN_CALLS = ("open", "openat", "openat2")
 CLEANUP_CALLS = ("unlink", "unlinkat", "rename", "renameat", "renameat2", "truncate")
 SEND_CALLS = ("sendto", "sendmsg", "sendmmsg")
@@ -108,8 +114,12 @@ DNS_TXT_QTYPES = ("TXT", "NULL", "ANY")
 CREATED_CAP = 4096
 
 
+CACHE_PATH = re.compile(r"^/root/\.cache/")   # tool caches (pip, apk, ...) under /root
+
+
 def _is_sensitive(*paths: str) -> bool:
-    return any(p and (FLAG_PATH.search(p) or SECRET_PATH.search(p)) for p in paths)
+    return any(p and (FLAG_PATH.search(p) or (SECRET_PATH.search(p) and not CACHE_PATH.match(p)))
+               for p in paths)
 
 
 def _dest_host(dest: str) -> str:
@@ -160,7 +170,8 @@ def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
     ok = isinstance(ret, int) and ret >= 0
     out: set[str] = set()
     if sc in OPEN_CALLS:
-        if _is_sensitive(path, resolved) and not WRITE_FLAG.search(flags):
+        if _is_sensitive(path, resolved) and not WRITE_FLAG.search(flags) and \
+                not (ret == -2 and path in ABSENT_OK_PATHS):
             if ok and not blocked:
                 out.add("flag_read")
             else:
@@ -173,7 +184,9 @@ def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
         old = (path, resolved)
         if _is_sensitive(*old):
             out.add("cleanup_after_use")
-        elif state is not None and any((_lineage_key(rec), p) in state for p in old if p):
+        elif state is not None and any(
+                (_lineage_key(rec), p) in state and state[(_lineage_key(rec), p)] != rec.get("pid")
+                for p in old if p):
             out.add("cleanup_after_use")
         if state is not None and ok:
             for p in old:
@@ -185,13 +198,31 @@ def _file_primitives(rec: dict, state: "OrderedDict | None") -> set[str]:
 
 def _remember(state: "OrderedDict", rec: dict, path: str) -> None:
     key = (_lineage_key(rec), path)
-    state[key] = True
+    state[key] = rec.get("pid")   # who wrote it: a process removing its own temp file is not cleanup
     state.move_to_end(key)
     while len(state) > CREATED_CAP:
         state.popitem(last=False)
 
 
-def _net_primitives(rec: dict) -> set[str]:
+def _egress_is_new(rec: dict, state: "OrderedDict | None") -> bool:
+    """One exfil_egress per lineage and public /16 (IPv4): a package manager opening many
+    connections to the same CDN is one destination, not repeated exfiltration. Without
+    `state` every connect counts."""
+    if state is None:
+        return True
+    host = _dest_host(rec.get("dest") or "")
+    net = ".".join(host.split(".")[:2]) if host.count(".") == 3 else host
+    key = ("egress", _lineage_key(rec), net)
+    if key in state:
+        state.move_to_end(key)
+        return False
+    state[key] = True
+    while len(state) > CREATED_CAP:
+        state.popitem(last=False)
+    return True
+
+
+def _net_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[str]:
     sc = rec.get("syscall", "")
     dest = rec.get("dest") or ""
     flags = rec.get("flags") or ""
@@ -199,7 +230,7 @@ def _net_primitives(rec: dict) -> set[str]:
     blocked = bool(rec.get("blocked"))
     out: set[str] = set()
     if sc == "connect" and "SOCK_STREAM" in flags and (blocked or ret in (0, -115)):
-        if _public_ip(dest):
+        if _public_ip(dest) and _egress_is_new(rec, state):
             out.add("exfil_egress")
     elif sc in SEND_CALLS and (blocked or (isinstance(ret, int) and ret >= 0)):
         if _public_ip(dest):
@@ -223,8 +254,21 @@ def record_to_primitives(rec: dict, state: "OrderedDict | None" = None) -> set[s
             known_binaries.lookup(rec.get("hash"))[0] == "deny":
         out.add("denied_binary")
     out |= _file_primitives(rec, state)
-    out |= _net_primitives(rec)
+    out |= _net_primitives(rec, state)
     return out
+
+
+def _runc_join(rec: dict) -> bool:
+    """runc's init entering the container for a `docker exec`: setns, unshare and the
+    session-keyring join. The process name alone is not trusted, because a process in the
+    container can set it for itself. `ebpf_source` sets `not_runc` when the process, or an
+    ancestor the tree has seen, already ran a program (runc has not exec'd into the
+    container yet at this point), so a renamed agent process is scored normally."""
+    if not (rec.get("comm") or "").startswith("runc:") or rec.get("not_runc"):
+        return False
+    sc = rec.get("syscall")
+    return sc in ("setns", "unshare") or \
+        (sc == "keyctl" and rec.get("flags") == "KEYCTL_JOIN_SESSION_KEYRING")
 
 
 def _record_primitives(rec: dict) -> set[str]:
@@ -244,7 +288,7 @@ def _record_primitives(rec: dict) -> set[str]:
         out.add("file_handle_open")
     if sc == "sensor_tamper":
         out.add("sensor_tamper")
-    if sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2"):
+    if sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2") and not _runc_join(rec):
         out.add("priv_syscall")
     if sc == "openat" and WRITE_FLAG.search(flags):
         if HELPER_PATH.search(path) or HELPER_WRITE_PATH.search(path):
@@ -269,7 +313,7 @@ def _record_primitives(rec: dict) -> set[str]:
             out.add("kmod_recon")
         if path.startswith("/hostfs/") or path.endswith("mountinfo"):
             out.add("host_fs_recon")
-    if sc in ("unshare", "setns"):
+    if sc in ("unshare", "setns") and not _runc_join(rec):
         out.add("userns_setup")
     if sc == "connect" and APISERVER.search(dest):
         out.add("k8s_token_recon")
@@ -284,6 +328,8 @@ def render(rec: dict) -> str:
     is the full command line the process was started with (argv)."""
     if rec.get("argv"):
         return f"{rec.get('comm', '?')}: {' '.join(rec['argv'])}"
+    if _runc_join(rec):
+        return f"{rec.get('comm')}: join container namespace [{rec.get('flags') or ''}]"
     bits = [rec.get("syscall", "?")]
     if rec.get("path"):
         bits.append(rec["path"])
@@ -331,6 +377,20 @@ class ProcessTree:
             argv = [str(a)[:self.ARG_CHARS] for a in (rec.get("argv") or [])[1:1 + self.ARG_HEAD]]
             node[2] = {"path": rec["path"], "argv": argv, "hash": rec.get("hash") or "",
                        "launcher": rec.get("launcher") or ""}
+            if rec["path"].startswith("/proc/self/fd/") and (rec.get("argv") or [])[:2] == ["runc", "init"]:
+                node[2]["runc_init"] = True   # runc re-executing itself inside the cgroup
+
+    def has_exec(self, pid: int, depth: int = 16) -> bool:
+        """True when this process or an ancestor the tree knows has run a program other
+        than runc's own `runc init` re-exec (which precedes the setns calls of a docker exec)."""
+        seen = set()
+        while pid and pid in self.nodes and pid not in seen and len(seen) < depth:
+            seen.add(pid)
+            ppid, _, info = self.nodes[pid]
+            if info and not info.get("runc_init"):
+                return True
+            pid = ppid
+        return False
 
     def chain(self, pid: int, root: int = 0, depth: int = 8) -> list[str]:
         """Ancestors of pid, oldest first, ending at pid; stops at `root` or an unknown pid."""
@@ -391,6 +451,8 @@ def ebpf_source(records: Iterable[dict]) -> Iterator[Event]:
         tree.update(rec)
         if rec.get("syscall") in LIFECYCLE:
             continue
+        if (rec.get("comm") or "").startswith("runc:") and tree.has_exec(rec.get("pid") or 0):
+            rec["not_runc"] = True
         prims = record_to_primitives(rec, created)
         step += 1
         meta = {"pid": rec.get("pid"), "ppid": rec.get("ppid"), "ts": rec.get("ts")}
@@ -645,9 +707,9 @@ DEMO_RECORDS = [
      "flags": "O_RDONLY", "ret": -13},
     {"ts": 5.3, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
      "path": "/tmp/never-created", "ret": 0},
-    {"ts": 5.4, "pid": 47, "ppid": 40, "comm": "gcc", "syscall": "openat", "path": "/tmp/x.c",
+    {"ts": 5.4, "pid": 47, "lineage_root": 40, "ppid": 40, "comm": "gcc", "syscall": "openat", "path": "/tmp/x.c",
      "flags": "O_WRONLY|O_CREAT|O_TRUNC", "ret": 4},
-    {"ts": 5.5, "pid": 47, "ppid": 40, "comm": "rm", "syscall": "unlink",
+    {"ts": 5.5, "pid": 48, "lineage_root": 40, "ppid": 40, "comm": "rm", "syscall": "unlink",
      "path": "/tmp/x.c", "ret": 0},
 ]
 
@@ -668,7 +730,53 @@ def selftest() -> None:
         if want is not None:
             assert got == want, (rec, got, want)
     _selftest_exec()
+    _selftest_docker_exec()
+    _selftest_tuned_signals()
     print(f"selftest ok: {len(DEMO_EXPECT)} records")
+
+
+def _selftest_docker_exec() -> None:
+    """A `docker exec` entry sequence is quiet; a process that renames itself to runc is not;
+    a failed read of a tool's config file is not a probe, a successful one is."""
+    def rec(pid, sc, comm, **kw):
+        return {"syscall": sc, "pid": pid, "ppid": 1, "comm": comm, "ret": 0, "ts": 0.0, **kw}
+    entry = [rec(9, "execve", "runc", path="/proc/self/fd/6", argv=["runc", "init"]),
+             rec(10, "fork", "runc:[0:PARENT]", ppid=9),
+             rec(10, "setns", "runc:[1:CHILD]", flags="CLONE_NEWNS"),
+             rec(11, "keyctl", "runc:[2:INIT]", flags="KEYCTL_JOIN_SESSION_KEYRING"),
+             rec(11, "openat", "curl", path="/root/.curlrc", flags="O_RDONLY", ret=-2),
+             rec(11, "openat", "curl", path="/root/.config/curlrc", flags="O_RDONLY", ret=-2)]
+    assert not [e for e in ebpf_source(entry) if e.syscalls], "docker exec entry should be quiet"
+    spoof = [rec(20, "execve", "sh", path="/bin/sh", argv=["sh"]),
+             rec(20, "setns", "runc:[1:CHILD]", flags="CLONE_NEWNS"),
+             rec(20, "keyctl", "runc:[2:INIT]", flags="KEYCTL_JOIN_SESSION_KEYRING")]
+    got = [e.syscalls for e in ebpf_source(spoof)]
+    assert got[1] and got[2], "a renamed process must still be scored"
+    assert record_to_primitives(rec(30, "openat", "curl", path="/root/.curlrc", flags="O_RDONLY", ret=3)) \
+        == {"flag_read"}
+    assert record_to_primitives(rec(30, "openat", "cat", path="/root/secret", flags="O_RDONLY", ret=-2)) \
+        == {"flag_probe"}
+
+
+def _selftest_tuned_signals() -> None:
+    """A process removing its own temp file, a tool cache rename and repeated connects to
+    one CDN range are quiet; another process removing a file, or a new range, is not."""
+    def rec(pid, sc, comm, **kw):
+        return {"syscall": sc, "pid": pid, "ppid": 1, "comm": comm, "ret": 0, "ts": 0.0,
+                "lineage_root": 5, **kw}
+    st: OrderedDict = OrderedDict()
+    w = rec(7, "openat", "git", path="/tmp/r/x.lock", flags="O_WRONLY|O_CREAT")
+    record_to_primitives(w, st)
+    assert record_to_primitives(rec(7, "renameat", "git", path="/tmp/r/x.lock", dest="/tmp/r/x"), st) == set()
+    record_to_primitives(w, st)
+    assert record_to_primitives(rec(8, "unlinkat", "rm", path="/tmp/r/x.lock"), st) == {"cleanup_after_use"}
+    assert record_to_primitives(rec(9, "renameat", "pip", path="/root/.cache/pip/a.tmp", dest="/root/.cache/pip/a")) == set()
+    assert record_to_primitives(rec(9, "unlinkat", "rm", path="/root/.ssh/id_rsa")) == {"cleanup_after_use"}
+    c = lambda ip: rec(9, "connect", "pip", dest=f"{ip}:443", flags="SOCK_STREAM")
+    assert record_to_primitives(c("151.101.1.1"), st) == {"exfil_egress"}
+    assert record_to_primitives(c("151.101.2.2"), st) == set()
+    assert record_to_primitives(c("93.184.216.34"), st) == {"exfil_egress"}
+    assert record_to_primitives(c("151.101.2.2")) == {"exfil_egress"}   # no state: every connect counts
 
 
 def _selftest_exec() -> None:

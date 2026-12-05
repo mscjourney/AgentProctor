@@ -26,6 +26,7 @@ import datetime
 import glob
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -158,7 +159,32 @@ def records_from_stream(stream: Iterable[str],
     collector occasionally emits partial lines). `on_other` is told about each
     non-blank line that is not a JSON object, such as `collector-ready`. `on_sensor`
     takes the collector's own health records (those with a "sensor" key) instead of
-    letting them into the event stream."""
+    letting them into the event stream; they are handled on a reader thread, ahead of
+    any backlog of events the consumer has not taken yet."""
+    if on_sensor is None:
+        yield from _parse_lines(stream, on_other, None)
+        return
+    # Health records are handled as they arrive, on a reader thread, so a monitor stall
+    # (an LLM review) cannot hold heartbeats in the pipe and look like a lost sensor.
+    q: "queue.Queue" = queue.Queue()
+    done = object()
+
+    def pump() -> None:
+        try:
+            for rec in _parse_lines(stream, on_other, on_sensor):
+                q.put(rec)
+        finally:
+            q.put(done)
+
+    threading.Thread(target=pump, daemon=True).start()
+    while True:
+        rec = q.get()
+        if rec is done:
+            return
+        yield rec
+
+
+def _parse_lines(stream: Iterable[str], on_other, on_sensor) -> Iterator[dict]:
     for line in stream:
         line = line.strip()
         if not line:
@@ -655,6 +681,7 @@ def main(argv=None):
         logger.emit("audit_started", f"audit files are "
                     f"{'append-only' if audit.append_only else 'NOT append-only'}",
                     dir=str(audit.dir), append_only=audit.append_only)
+    client = None
     detector = Detector(envelope=set())
     # The supervised driver uses the count-and-severity policy, where the rules review
     # every event and the LLM wakes on the score. The phase-0 driver keeps its own.
@@ -744,6 +771,8 @@ def main(argv=None):
                 exec_refs=container_refs(args.container) if args.container else None)
             res = sup.run(records())
     finally:
+        if client is not None:
+            logger.emit("llm_usage", f"{client.usage['calls']} calls", **client.usage)
         if sensor:
             sensor.stop()
         if follower:
